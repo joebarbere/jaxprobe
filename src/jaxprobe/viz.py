@@ -545,9 +545,14 @@ def record(fn: Callable, *args, params_argnum: int = 0, name: str = "model", col
         rec = {"act": _rms_pos(outs[0], tok_shape)}
         lab = in_label[n["id"]]
         o = np.asarray(outs[0], np.float32)
-        if "softmax" in lab and o.ndim >= 2 and o.shape[-1] == o.shape[-2]:
-            hp = o.reshape(-1, o.shape[-2], o.shape[-1])          # batch row 0's heads come first
-            rec["attn"] = hp[:max_heads, :max_len, :max_len]
+        if "softmax" in lab:
+            # the pattern: a tap right after the softmax, or (no tap between) the probabilities the value mix
+            # reads; either way rows that are distributions, batch row 0's heads first
+            cands = [o] if n["kind"] != "mix" else [np.asarray(x, np.float32) for x in ins]
+            for x in cands:
+                if x.ndim >= 3 and x.min() >= 0 and np.allclose(x.sum(-1), 1, atol=2e-2):
+                    rec["attn"] = x.reshape(-1, x.shape[-2], x.shape[-1])[:max_heads, :max_len, :max_len]
+                    break
         if n["kind"] == "matmul" and any(t in lab for t in ("relu", "gelu")):
             x = np.asarray(ins[0], np.float32)
             rec["active"] = float((x > 0).mean())
@@ -960,6 +965,7 @@ function select(n){if(sel)sel.el.classList.remove("sel");sel=n;n.el.classList.ad
   +`<div id="actp"></div>`+io("from",ins[n.id],"src")+io("to",outs[n.id],"dst");if(window.actPanel)actPanel(n)}
 
 // ---------------------------------------------------------------- recorded forward pass (viz.record)
+let MODE=S.activity?"forward":"training";
 const A=S.activity;
 if(A){
 const b64=s=>{const b=atob(s),u=new Uint8Array(b.length);for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u};
@@ -1008,7 +1014,7 @@ function pulse(e,v,dur){const path=e.el,len=path.getTotalLength(),n=N[e.src];
  const c=mk("circle",{class:"pulse",r:(2+5*v).toFixed(1),fill:col,"fill-opacity":.85}),t0=performance.now();
  const f=t=>{const u=Math.min(1,(t-t0)/dur),p=path.getPointAtLength(u*len);c.setAttribute("cx",p.x);c.setAttribute("cy",p.y);
   u<1?requestAnimationFrame(f):c.remove()};requestAnimationFrame(f)}
-function step(){const before=N.map(fired);k=(k+1)%steps.length;const dur=+$("#speed").value*(GEN?1.6:1);
+function step(){const before=k<0?N.map(()=>-1):N.map(fired);k=(k+1)%steps.length;const dur=+$("#speed").value*(GEN?1.6:1);
  if(k>0)for(const n of N){const f=fired(n);if(f>=0&&f!==before[n.id]){const v=has(n)?val(n.id,f):0.4;
   for(const e of outs[n.id])pulse(e,v,dur*0.95)}}
  render();timer=setTimeout(step,k===steps.length-1?dur*5:GEN&&steps[k].ph===2?dur*3:dur)}
@@ -1043,7 +1049,7 @@ function heat(cv,rowsN,colsN,get,cur,curCol,cell){cv.width=colsN*cell;cv.height=
  for(let r=0;r<rowsN;r++)for(let c=0;c<colsN;c++){g.globalAlpha=Math.max(0.02,get(r,c));g.fillRect(c*cell,r*cell,cell,cell)}
  g.globalAlpha=1;g.strokeStyle=getComputedStyle(document.documentElement).getPropertyValue("--mix");g.lineWidth=2;
  if(cur>=0)g.strokeRect(1,cur*cell+1,colsN*cell-2,cell-2);if(curCol>=0)g.strokeRect(curCol*cell+1,1,cell-2,rowsN*cell-2)}
-window.actPanel=n=>{const box=$("#actp");if(!box)return;const a=AN[n.id];
+window.fpanel=n=>{const box=$("#actp");if(!box)return;const a=AN[n.id];
  if(!a){box.innerHTML=n.kind==="output"&&A.predictions?`<p class="stat">Top predictions are in the bar above; pick a token.</p>`:"";return}
  const f=fired(n),li=f<0?0:f,v=raw(n.id,li)*a.max;
  let h=`<p class="stat" style="margin:12px 0 2px">activity${a.layers>1?` · layer ${li+1} of ${a.layers}`:""}${posSel>=0&&a.per_position?` · position ${posSel}`:" · mean over positions"}</p>
@@ -1071,12 +1077,12 @@ window.actPanel=n=>{const box=$("#actp");if(!box)return;const a=AN[n.id];
   const off=(Math.min(li,Lx-1)*Hh+head)*T*Sx;heat(am,T,Sx,(r,c)=>a.attnU[off+r*Sx+c]/255,posSel<T?posSel:-1,-1,cell);
   document.querySelectorAll(".hb").forEach(b=>b.onclick=()=>{head=+b.dataset.h;actPanel(n)})}};
 if(GEN)k=0;
-render();
+render();window.frender=render;window.fstop=stop;
 }
 
 // ---------------------------------------------------------------- training timeline (viz.training)
 const TR=S.training;
-if(TR&&!S.activity){
+if(TR){
 const b64t=s=>{const b=atob(s),u=new Uint8Array(b.length);for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u};
 const M=TR.metrics.map(m=>Object.assign({},m,{u:b64t(m.values)})),nS=TR.steps.length;
 const names=[...new Set(M.map(m=>m.metric))];let t=nS-1,ly=0,ttimer=null;
@@ -1092,7 +1098,7 @@ function drawLoss(){const cv=$("#tloss");if(!loss){cv.style.display="none";retur
  const X=t/(nS-1||1)*(W-4)+2;g.strokeStyle=getComputedStyle(document.documentElement).getPropertyValue("--mix");g.beginPath();
  g.moveTo(X,0);g.lineTo(X,Hh);g.stroke();$("#tlossv").textContent=loss[t]!=null?"loss "+loss[t].toFixed(3):""}
 $("#tloss").onclick=ev=>{tstop();t=Math.round(ev.offsetX/$("#tloss").width*(nS-1));trender()};
-function trender(){const met=$("#tmetric").value;
+function trender(){const met=$("#tmetric").value;for(const n of N)n.el.classList.remove("dim");
  $("#tstep").textContent=TR.steps[t].toLocaleString()+(TR.tokens?` · ${fmt(TR.tokens[t])} tokens`:"");$("#tslide").value=t;
  $("#tlyr").textContent=`${ly+1} / ${maxL}`;$("#tlayer").value=ly;
  for(const n of N){const m=M.find(x=>x.node===n.id&&x.metric===met);
@@ -1116,10 +1122,18 @@ window.tpanel=n=>{const box=$("#actp");if(!box)return;const ms=M.filter(m=>m.nod
    ${TR.steps[t].toLocaleString()}: <b>${real(m,t,ly).toPrecision(4)}</b> <span class="stat">(range ${m.min.toPrecision(3)}
    – ${m.max.toPrecision(3)})</span></div><canvas id="th${i}"></canvas>`).join("");
  ms.forEach((m,i)=>theat($("#th"+i),m))};
-window.actPanel=n=>tpanel(n);
+window.trender=trender;window.tstop2=tstop;
 if(TR.unmatched.length)$("#legend").insertAdjacentHTML("afterend",`<p class="stat">not matched to a block:
  ${TR.unmatched.map(esc).join(", ")}</p>`);
-$("#tbar").style.display="flex";trender();
 }
+// both a recording and a training timeline: one view at a time
+window.actPanel=n=>{if(MODE==="training"&&window.tpanel)tpanel(n);else if(window.fpanel)fpanel(n)};
+function setMode(m){MODE=m;if(window.fstop)fstop();if(window.tstop2)tstop2();
+ $("#bar").style.display=m==="forward"&&A?"flex":"none";$("#tbar").style.display=m==="training"&&TR?"flex":"none";
+ $("#lensbox").style.display=m==="forward"?"":"none";
+ if(m==="forward"&&window.frender)frender();if(m==="training"&&window.trender)trender();if(sel)actPanel(sel)}
+if(A&&TR){$("header").insertAdjacentHTML("beforeend",`<select id="mode"><option value="forward">${A.kind==="generate"?
+ "generation":"forward pass"}</option><option value="training">training</option></select>`);$("#mode").onchange=ev=>setMode(ev.target.value)}
+if(A||TR)setMode(MODE);
 </script></body></html>
 """

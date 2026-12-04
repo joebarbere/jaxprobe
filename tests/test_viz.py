@@ -32,13 +32,14 @@ def _rope(x):
     return jnp.concatenate([a * c - b * s, a * s + b * c], -1)
 
 
-def _model(mlp="gelu", rope=False, scope_loop=False):
+def _model(mlp="gelu", rope=False, scope_loop=False, attn_tap=True):
     def block(x, lp):
         q, k, v = jnp.split(_rms(x, lp["ln1"]) @ lp["qkv"], 3, -1)
         sh = lambda a: a.reshape(T, H, D // H)
         q, k = (_rope(sh(q)), _rope(sh(k))) if rope else (sh(q), sh(k))
         s = jnp.einsum("qhd,khd->hqk", q, k) / math.sqrt(D // H)
-        p = jp.tap("attn", jax.nn.softmax(jnp.where(jnp.tril(jnp.ones((T, T), bool)), s, -1e9), -1))
+        p = jax.nn.softmax(jnp.where(jnp.tril(jnp.ones((T, T), bool)), s, -1e9), -1)
+        p = jp.tap("attn", p) if attn_tap else p
         x = x + jp.tap("attn_out", jnp.einsum("hqk,khd->qhd", p, sh(v)).reshape(T, D) @ lp["o"])
         h = _rms(x, lp["ln2"]) @ lp["up"]
         if mlp == "gelu":
@@ -284,3 +285,21 @@ def test_training_page(tmp_path):
     assert st["training"]["metrics"][0]["missing"] == 2                  # None (a NaN in the log) is kept missing
     page = viz.to_html(tmp_path / "t.html", st).read_text()
     assert '"training":' in page and 'id="tplay"' in page
+
+
+def test_attention_without_a_tap_is_read_from_the_value_mix():
+    p, t = _params(), jnp.arange(T)
+    st = viz.record(_model(attn_tap=False), p, t)
+    nodes = {n["id"]: n for n in st["nodes"]}
+    (k,) = [k for k, v in st["activity"]["nodes"].items() if "attn" in v]
+    assert nodes[k]["label"] == "mix values ·v"
+    _, caps = jp.run(_model(), p, t, capture=["layers.attn"])
+    e = st["activity"]["nodes"][k]
+    np.testing.assert_allclose(_u8(e["attn"], (L, H, T, T)), np.asarray(caps["layers.attn"]), atol=1 / 255)
+
+
+def test_one_page_with_a_recording_and_a_training_timeline(tmp_path):
+    st = viz.record(_model(), _params(), jnp.arange(T))
+    st = viz.training(st, [{"step": s, "loss": 1.0 / s, "resid.rms": [1.0, 2.0, 3.0]} for s in (1, 2, 3)])
+    page = viz.to_html(tmp_path / "b.html", st).read_text()
+    assert '"activity":' in page and '"training":' in page and "setMode" in page

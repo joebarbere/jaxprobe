@@ -1,6 +1,6 @@
 [project]
 name = "jaxprobe"
-version = "0.9.0"
+version = "0.9.1"
 description = "Interpretability tools for JAX models: capture, patch, sparse autoencoders, steering, circuits"
 readme = "README.md"
 license = "MIT"

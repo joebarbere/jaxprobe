@@ -130,7 +130,8 @@ Both mistakes raise `TapError` rather than returning wrong or leaked values.
   layers written as a Python loop (`scope(f"layer{i}")`) fold into one group, as a scan's do.
   `record` adds a forward pass on a real prompt: it runs the traced program op by op (scan bodies one layer at
   a time) and keeps, per block and layer, the output's RMS at each token position, attention patterns after a
-  softmax, the fraction of units active going into an MLP's output matmul, how much each residual branch adds
+  softmax (from a tap, or else from the probabilities the value mix reads, so untapped attention such as
+  `jax.nn.dot_product_attention`'s XLA path works too), the fraction of units active going into an MLP's output matmul, how much each residual branch adds
   to the stream, and (with `decode`) the model's top predictions. The page then plays the pass: blocks glow
   with their activity and pulses run along the edges, layer by layer, at one token position or all of them,
   with a layer × position heatmap and per-head attention patterns for the selected block. A log scale (the
@@ -140,7 +141,11 @@ Both mistakes raise `TapError` rather than returning wrong or leaked values.
   token by token: the layers sweep at each new position while the lens column shows the guess forming.
   `training` attaches per-layer metrics logged during training (`monitor.JsonlWriter` logs, or flat
   "resid.rms"-style keys) to the blocks whose taps they were measured at, and the page plays them over steps,
-  with the loss curve and a layer × step heatmap per metric.
+  with the loss curve and a layer × step heatmap per metric. A page with both a recording and a training
+  timeline switches between them. Recording runs op by op: on SmolLM2-135M (CPU) it takes 0.24 s for 12
+  tokens and 0.57 s for 256, once JAX's op caches are warm (the first call adds about a second). Page size is
+  the limit that matters: attention patterns grow with length squared, so the 256-token page is 6.1 MB at the
+  default cap (`max_len=128` positions, `max_heads=16`); lower them for smaller pages.
 - **planned for sae**: export to the SAELens / Gemma Scope layout.
 
 ## Checked on a real model
