@@ -39,6 +39,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from . import _theme
+
 __all__ = ["Unembed", "dla", "fit_tuned", "init_tuned", "layer_unembed", "logits", "rms_unembed", "stats",
            "to_html", "translate", "tuned_loss"]
 
@@ -302,8 +304,9 @@ def to_html(path, st: Mapping[str, Any], tokens: Sequence[int], decode: Callable
 
 _PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>__TITLE__</title><style>
-:root{--bg:#fbfbf9;--fg:#1d1d1b;--mute:#6b6b66;--line:#e2e1dc;--hi:37,99,235}
-@media (prefers-color-scheme:dark){:root{--bg:#141413;--fg:#ecebe6;--mute:#9b9a94;--line:#2c2c2a;--hi:96,145,255}}
+:root{color-scheme:dark;--bg:#141413;--fg:#ecebe6;--mute:#9b9a94;--line:#2c2c2a;--hi:96,145,255}
+:root.light{color-scheme:light;--bg:#fbfbf9;--fg:#1d1d1b;--mute:#6b6b66;--line:#e2e1dc;--hi:37,99,235}
+__THEME_CSS__
 body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.4 ui-sans-serif,system-ui,sans-serif}
 header{padding:16px}h1{font-size:17px;margin:0 0 4px}p{margin:0;color:var(--mute)}
 .wrap{overflow:auto;padding:0 16px 16px}table{border-collapse:collapse;font:12px ui-monospace,monospace}
@@ -311,8 +314,10 @@ td,th{border:1px solid var(--line);padding:3px 5px;white-space:pre;max-width:9em
 th{position:sticky;top:0;background:var(--bg);font-weight:600}th.l{left:0;position:sticky;background:var(--bg);color:var(--mute)}
 td.t{outline:2px solid rgb(var(--hi))}#tip{position:fixed;pointer-events:none;background:var(--bg);border:1px solid var(--line);
 padding:6px 8px;display:none;font:12px ui-monospace,monospace;white-space:pre}
-</style></head><body><header><h1>__TITLE__</h1><p id="sub"></p></header><div class="wrap"><table id="g"></table></div>
+header{display:flex;gap:12px;align-items:flex-start}
+</style></head><body><header><div><h1>__TITLE__</h1><p id="sub"></p></div>__THEME_BUTTON__</header><div class="wrap"><table id="g"></table></div>
 <div id="tip"></div><script>
+__THEME_JS__
 const D=__DATA__;
 const esc=s=>s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 const show=s=>{const t=JSON.stringify(s).slice(1,-1);return t===''?'\u2205':t.trim()===''?t.replace(/ /g,'\u2423'):t};
@@ -335,3 +340,5 @@ g.addEventListener('mousemove',e=>{const td=e.target.closest('td');if(!td){tip.s
  tip.style.left=Math.min(e.clientX+12,innerWidth-tip.offsetWidth-8)+'px';tip.style.top=(e.clientY+12)+'px'});
 g.addEventListener('mouseleave',()=>tip.style.display='none');
 </script></body></html>"""
+_PAGE = _theme.apply(_PAGE)
+

@@ -41,6 +41,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from . import _theme
+
 # log10 bin edges for the activation histogram: 1e-4 … 1e3 in steps of 0.125 decades (activations above or below
 # land in the outermost bins)
 LOG10_EDGES = np.arange(-4.0, 3.0 + 1e-9, 0.125, dtype=np.float32)
@@ -387,9 +389,11 @@ _PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>__TITLE__</title>
 <style>
-:root{--bg:#fbfbf9;--fg:#1d1d1b;--mut:#6b6b66;--line:#deded8;--card:#fff;--hi:31,111,235;--pos:#1a7f37;--neg:#b42318}
-@media (prefers-color-scheme:dark){:root{--bg:#161615;--fg:#e8e8e3;--mut:#9b9b94;--line:#33332f;--card:#1e1e1c;
---hi:88,166,255;--pos:#4ac26b;--neg:#f47067}}
+:root{color-scheme:dark;--bg:#161615;--fg:#e8e8e3;--mut:#9b9b94;--line:#33332f;--card:#1e1e1c;
+--hi:88,166,255;--pos:#4ac26b;--neg:#f47067}
+:root.light{color-scheme:light;--bg:#fbfbf9;--fg:#1d1d1b;--mut:#6b6b66;--line:#deded8;--card:#fff;--hi:31,111,235;
+--pos:#1a7f37;--neg:#b42318}
+__THEME_CSS__
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif}
 header{padding:12px 16px;border-bottom:1px solid var(--line);display:flex;gap:12px;align-items:center;flex-wrap:wrap}
 h1{font-size:16px;margin:0}input{font:inherit;padding:4px 8px;border:1px solid var(--line);border-radius:6px;
@@ -408,10 +412,11 @@ h2{font-size:15px;margin:0 0 6px}h3{font-size:13px;margin:12px 0 4px;color:var(-
 svg{width:100%;height:70px;display:block}
 </style></head><body>
 <header><h1>__TITLE__</h1><input id="q" placeholder="feature id" inputmode="numeric">
-<span class="mut" id="info"></span></header>
+<span class="mut" id="info"></span>__THEME_BUTTON__</header>
 <main><div class="panel"><canvas id="map" width="800" height="800"></canvas><div id="list"></div>
 <p class="mut" id="legend"></p></div><div class="panel" id="card"><p class="mut">Pick a feature.</p></div></main>
 <script>
+__THEME_JS__
 const D=__DATA__;const V=D.vocab,F=D.features,byId=new Map(F.map(f=>[f.i,f]));
 const $=s=>document.querySelector(s);const esc=s=>s.replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const tok=i=>esc(V[i]).replace(/\n/g,"⏎");
@@ -450,3 +455,5 @@ $("#q").addEventListener("change",e=>show(+e.target.value));draw();
 const h0=+location.hash.slice(1);if(byId.has(h0))show(h0);else if(F.length)show([...F].sort((a,b)=>b.d-a.d)[0].i);
 </script></body></html>
 """
+_PAGE = _theme.apply(_PAGE, on_change="draw();")      # the map canvas reads its colours when drawn
+

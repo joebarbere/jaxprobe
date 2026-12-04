@@ -33,7 +33,7 @@ from typing import Any
 import jax
 import numpy as np
 
-from . import core
+from . import _theme, core
 from . import lens as _lens
 
 __all__ = ["generate", "record", "structure", "summary", "to_html", "training"]
@@ -820,12 +820,13 @@ _PAGE = r"""<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>__TITLE__</title>
 <style>
-:root{--bg:#fbfaf7;--fg:#1d1d1b;--muted:#6b6a64;--line:#d9d6cc;--panel:#ffffff;
+:root{color-scheme:dark;--bg:#161614;--fg:#ecebe6;--muted:#9c9a92;--line:#3a3935;--panel:#1f1f1c;
+ --matmul:#7aa4e0;--lookup:#b394dd;--scale:#cbbd8a;--bias:#cbbd8a;--mix:#e98d68;--merge:#5cc4a2;--tap:#aaa;--op:#e07aab;
+ --io:#ecebe6;--group:#24231f}
+:root.light{color-scheme:light;--bg:#fbfaf7;--fg:#1d1d1b;--muted:#6b6a64;--line:#d9d6cc;--panel:#ffffff;
  --matmul:#3b6fb6;--lookup:#7a5aa8;--scale:#9a8c5b;--bias:#9a8c5b;--mix:#c0603a;--merge:#2e8a6e;--tap:#888;--op:#a8326e;
  --io:#1d1d1b;--group:#efece4}
-@media (prefers-color-scheme:dark){:root{--bg:#161614;--fg:#ecebe6;--muted:#9c9a92;--line:#3a3935;--panel:#1f1f1c;
- --matmul:#7aa4e0;--lookup:#b394dd;--scale:#cbbd8a;--bias:#cbbd8a;--mix:#e98d68;--merge:#5cc4a2;--tap:#aaa;--op:#e07aab;
- --io:#ecebe6;--group:#24231f}}
+__THEME_CSS__
 *{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg);
  display:flex;flex-direction:column;height:100vh}
 header{padding:14px 20px;border-bottom:1px solid var(--line);display:flex;gap:24px;align-items:baseline;flex-wrap:wrap}
@@ -866,7 +867,8 @@ code{font:12px ui-monospace,monospace}
 #lensbox tr.cur{background:var(--group);font-weight:600}#lensbox .pb{height:6px;background:var(--mix);border-radius:2px}
 </style></head><body>
 <header><h1 id="title"></h1><span class="stat">parameters <b id="np"></b></span>
-<span class="stat">FLOPs per call <b id="nf"></b></span><span class="stat">blocks <b id="nb"></b></span></header>
+<span class="stat">FLOPs per call <b id="nf"></b></span><span class="stat">blocks <b id="nb"></b></span>
+__THEME_BUTTON__</header>
 <div id="bar"><button id="play">▶ play</button><span class="stat">layer <b id="lyr"></b></span>
 <input type="range" id="slide" min="0" value="0"><select id="speed"><option value="600">slow</option>
 <option value="260" selected>normal</option><option value="90">fast</option></select>
@@ -885,6 +887,7 @@ shapes, FLOPs and taps. Hover an edge for the operations along it.</p><div class
 <script>
 const S=__DATA__;
 const $=s=>document.querySelector(s),NS="http://www.w3.org/2000/svg";
+__THEME_JS__
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const fmt=n=>n>=1e12?(n/1e12).toFixed(2)+" T":n>=1e9?(n/1e9).toFixed(2)+" G":n>=1e6?(n/1e6).toFixed(2)+" M":n>=1e3?(n/1e3).toFixed(1)+" k":String(n);
 const KIND={input:"input",output:"output",matmul:"weight matmul",lookup:"lookup (embedding)",scale:"gain (×weight)",
@@ -1137,3 +1140,6 @@ if(A&&TR){$("header").insertAdjacentHTML("beforeend",`<select id="mode"><option 
 if(A||TR)setMode(MODE);
 </script></body></html>
 """
+_PAGE = _theme.apply(_PAGE, on_change="if(typeof sel!=='undefined'&&sel&&window.actPanel)actPanel(sel);"
+                     "if(typeof MODE!=='undefined'&&MODE==='training'&&window.trender)trender();")
+

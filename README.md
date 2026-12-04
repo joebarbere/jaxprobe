@@ -148,6 +148,9 @@ Both mistakes raise `TapError` rather than returning wrong or leaked values.
   default cap (`max_len=128` positions, `max_heads=16`); lower them for smaller pages.
 - **planned for sae**: export to the SAELens / Gemma Scope layout.
 
+Every HTML page jaxprobe writes (`viz`, `dash`, `lens`) is one self-contained file that opens in dark mode; a
+button in its header switches to light, and the page remembers the choice.
+
 ## Checked on a real model
 
 On SmolLM2-135M (float32, AMD RX 7600 XT, JAX 0.12.1 on ROCm), with taps added to the

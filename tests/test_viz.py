@@ -178,6 +178,7 @@ def test_summary_and_html(tmp_path):
     out = viz.to_html(tmp_path / "m.html", st)
     page = out.read_text()
     assert page.count("</script>") == 1 and "&lt;/script&gt;" in page   # data can't close the script tag
+    assert ":root{color-scheme:dark;" in page and ":root.light{" in page and 'id="theme"' in page  # dark default
     blob = page[page.index("const S=") + 8: page.index(";\nconst $=")]
     assert json.loads(blob.replace("<\\/", "</"))["totals"] == st["totals"]
 
