@@ -179,3 +179,60 @@ def test_summary_and_html(tmp_path):
     assert page.count("</script>") == 1 and "&lt;/script&gt;" in page   # data can't close the script tag
     blob = page[page.index("const S=") + 8: page.index(";\nconst $=")]
     assert json.loads(blob.replace("<\\/", "</"))["totals"] == st["totals"]
+
+
+# ---------------------------------------------------------------- record
+def _u8(s, shape):
+    import base64
+    return np.frombuffer(base64.b64decode(s), np.uint8).reshape(shape) / 255
+
+
+def test_the_interpreter_computes_the_model():
+    m, p, t = _model(), _params(), jnp.arange(T)
+    _, closed, flat, _ = viz._analyse(m, (p, t), 0, "m", True, {})
+    seen = []
+    out = viz._eval(closed.jaxpr, closed.consts, jax.tree.leaves((p, t)), flat,
+                    lambda i, lin, ins, outs: seen.append((i, lin)))
+    np.testing.assert_allclose(out[0], m(p, t), rtol=1e-5, atol=1e-6)
+    layer_ops = [i for i, op in enumerate(flat.ops) if op["repeat"] == L]
+    assert {lin for i, lin in seen if i in layer_ops} == set(range(L))   # each layer's ops, once per layer
+
+
+def test_record_matches_the_models_own_activations():
+    m, p, t = _model(), _params(), jnp.arange(T)
+    st = viz.record(m, p, t, decode=lambda i: f"<{i}>")
+    a, nodes = st["activity"], {n["id"]: n for n in st["nodes"]}
+    _, caps = jp.run(m, p, t, capture=True)
+    by_tap = {tp: nid for nid, n in nodes.items() for tp in n["taps"]}
+
+    e = a["nodes"][by_tap["layers.resid"]]
+    rms = np.sqrt((np.asarray(caps["layers.resid"]) ** 2).mean(-1))                  # (L, T)
+    np.testing.assert_allclose(_u8(e["act"], (L, T)) * e["max"], rms, atol=e["max"] / 255)
+    e = a["nodes"][by_tap["layers.attn"]]
+    assert e["attn_shape"] == [L, H, T, T]
+    np.testing.assert_allclose(_u8(e["attn"], (L, H, T, T)), np.asarray(caps["layers.attn"]), atol=1 / 255)
+    down = next(nid for nid, n in nodes.items() if n["label"] == "down")
+    np.testing.assert_allclose(a["nodes"][down]["active"], [0.5] * L, atol=0.1)      # gelu input: about half > 0
+    merge = next(nid for nid, n in nodes.items() if n["kind"] == "merge")
+    w = _u8(a["nodes"][merge]["write"], (L, 2, T)) * a["nodes"][merge]["write_max"]
+    attn_out = np.sqrt((np.asarray(caps["layers.attn_out"]) ** 2).mean(-1))
+    np.testing.assert_allclose(w[:, 1], attn_out, atol=a["nodes"][merge]["write_max"] / 255)
+    assert a["tokens"] == [f"<{i}>" for i in range(T)]
+    top = np.argsort(-np.asarray(m(p, t))[-1])[:5]
+    assert [x[0] for x in a["predictions"][-1]] == [f"<{i}>" for i in top]
+
+
+def test_record_of_a_python_loop_equals_the_scan():
+    p, t = _params(), jnp.arange(T)
+    a = viz.record(_model(), p, t)["activity"]["nodes"]
+    b = viz.record(_model(scope_loop=True), p, t)["activity"]["nodes"]
+    assert a.keys() == b.keys()
+    for k in a:
+        np.testing.assert_allclose(_u8(a[k]["act"], (a[k]["layers"], -1)) * a[k]["max"],
+                                   _u8(b[k]["act"], (b[k]["layers"], -1)) * b[k]["max"], atol=2 * a[k]["max"] / 255)
+
+
+def test_recorded_page_has_the_player(tmp_path):
+    st = viz.record(_model(), _params(), jnp.arange(T))
+    page = viz.to_html(tmp_path / "r.html", st).read_text()
+    assert '"activity":' in page and 'id="play"' in page

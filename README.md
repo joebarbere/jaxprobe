@@ -5,7 +5,7 @@ browse features, and trace circuits. PyTorch has TransformerLens, nnsight, SAELe
 JAX has had no maintained equivalent since Penzai was archived. jaxprobe aims to fill that gap.
 
 **Status: pre-alpha.** `core`, `sae`, `steer`, `dash`, `autointerp`, `lens`, `monitor`, `trace`, `directions`, `io`, `probe`,
-`reduce`, `batch` and `viz` (architecture diagrams; activity animation is in progress) work and are tested. The
+`reduce`, `batch` and `viz` (architecture diagrams and animated forward passes) work and are tested. The
 API may still change.
 
 ## Quick start
@@ -126,7 +126,15 @@ Both mistakes raise `TapError` rather than returning wrong or leaked values.
   with how many times it repeats; `scope` and `scan` names group the blocks. It counts each weight's parameters
   and each matmul's FLOPs, and takes `jax.ShapeDtypeStruct`s, so a model's structure needs no weights.
   `to_html` draws it as one self-contained page: a layered diagram, residual and skip connections in their own
-  lanes, and a panel with each block's weight, shapes, FLOPs and taps. `summary` prints it as text.
+  lanes, and a panel with each block's weight, shapes, FLOPs and taps. `summary` prints it as text. Identical
+  layers written as a Python loop (`scope(f"layer{i}")`) fold into one group, as a scan's do.
+  `record` adds a forward pass on a real prompt: it runs the traced program op by op (scan bodies one layer at
+  a time) and keeps, per block and layer, the output's RMS at each token position, attention patterns after a
+  softmax, the fraction of units active going into an MLP's output matmul, how much each residual branch adds
+  to the stream, and (with `decode`) the model's top predictions. The page then plays the pass: blocks glow
+  with their activity and pulses run along the edges, layer by layer, at one token position or all of them,
+  with a layer × position heatmap and per-head attention patterns for the selected block. A log scale (the
+  default) keeps rare huge values from hiding the rest.
 - **planned for sae**: export to the SAELens / Gemma Scope layout.
 
 ## Checked on a real model
@@ -160,6 +168,12 @@ On SmolLM2-135M (float32, AMD RX 7600 XT, JAX 0.12.1 on ROCm), with taps added t
   124,373,760 parameters and 284,884,992 forward FLOPs per token, exactly smallrun's own counts (its 854,654,976
   is training: 3× forward). With `--pos rope --mlp relu2` the learned position table disappears and the edges
   read rotary and relu²; the loss's log-sum-exp isn't mistaken for a residual merge.
+
+`viz.record` on SmolLM2-135M (float32, CPU), "The capital of France is Paris. The capital of Germany is": 12
+tokens through 30 layers in 1.6 s, a 75 kB page; it predicts " Berlin" (85%). The MLP output heatmap shows
+two massive activations at the first token (RMS 805 against single digits elsewhere), the outliers the log
+scale is for. In the tests, every recorded value matches jaxprobe's own captures to one quantisation step, and
+the op-by-op interpreter reproduces the model's output.
 
 0.8.0, `io.diff` on a published weight-space-programming edit. Takehi et al.'s
 ["Sparks of Weight-Space Programming"](https://rikiyat.github.io/blog/weight-space-programming/) say an LLM

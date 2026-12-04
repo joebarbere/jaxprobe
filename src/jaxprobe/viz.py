@@ -21,6 +21,7 @@ and `jax.named_scope` names group the anchors. Nothing runs on the device: abstr
 from __future__ import annotations
 
 import collections
+import contextlib
 import html
 import json
 import math
@@ -34,7 +35,7 @@ import numpy as np
 
 from . import core
 
-__all__ = ["structure", "summary", "to_html"]
+__all__ = ["record", "structure", "summary", "to_html"]
 
 # Ops that only move or retype data: a weight passed through them is still that weight.
 _LAYOUT = {"convert_element_type", "reshape", "transpose", "broadcast_in_dim", "squeeze", "expand_dims", "copy",
@@ -57,6 +58,7 @@ class _Flat:
         self.parent: dict[int, int] = {}
         self.aval: dict[int, Any] = {}
         self.const: set[int] = set()
+        self.index: dict[int, int] = {}          # id(eqn) -> index in ops, for record()'s interpreter
 
     def find(self, v: int) -> int:
         while self.parent.get(v, v) != v:
@@ -128,6 +130,7 @@ def _flatten(jaxpr, flat: _Flat, prefix: str = "", repeat: int = 1):
             for bo, oo in zip(sub.outvars, e.outvars):
                 flat.alias(bo, oo)
             continue
+        flat.index[id(e)] = len(flat.ops)
         flat.ops.append({"prim": name, "path": path, "repeat": repeat, "params": e.params,
                          "ins": [flat.var(v) for v in e.invars], "outs": [flat.var(v) for v in e.outvars],
                          "in_avals": [v.aval for v in e.invars], "out_avals": [v.aval for v in e.outvars]})
@@ -175,16 +178,7 @@ def _shape_str(a) -> str:
 
 
 # ---------------------------------------------------------------- structure
-def structure(fn: Callable, *args, params_argnum: int = 0, name: str = "model", collapse: bool = True,
-              **kwargs) -> dict:
-    """Trace fn(*args, **kwargs) and return its architecture as a JSON-ready dict: anchors ("nodes"), dataflow
-    between them ("edges"), the groups that scopes and scans make ("groups"), the taps, and totals. Arguments
-    may be arrays or `jax.ShapeDtypeStruct`s. `params_argnum` says which argument holds the weights; the
-    others are inputs. FLOPs count matmuls only (2 × multiply-adds), per call, all repeats included in totals.
-
-    collapse=True folds identical sibling groups whose names differ only by a number (layers written as a Python
-    loop under `jaxprobe.scope(f"layer{i}")`) into one group drawn once, as `scan` layers are. Each node lists
-    the jaxpr op behind each of its instances in "ops"."""
+def _analyse(fn, args, params_argnum, name, collapse, kwargs):
     def traced(*a):
         return core.run(fn, *a, capture=True, **kwargs)
 
@@ -417,11 +411,179 @@ def structure(fn: Callable, *args, params_argnum: int = 0, name: str = "model", 
         if kids and groups[g]["repeat"] == 1:
             groups[g]["repeat"] = min(kids)
     total_params = sum(p[2] for p in pnames.values())
-    return {"name": name, "nodes": nodes, "edges": edge_list, "groups": sorted(groups.values(), key=lambda g: g["path"]),
+    st = {"name": name, "nodes": nodes, "edges": edge_list, "groups": sorted(groups.values(), key=lambda g: g["path"]),
             "taps": sorted({t for ts in taps.values() for t in ts}),
             "weights": {p[0]: {"shape": list(p[1]), "params": p[2]} for p in pnames.values()},
             "totals": {"params": int(total_params), "flops": int(total_flops), "anchors": len(nodes),
                        "ops": len(ops)}}
+    return st, closed, flat, inputs
+
+
+def structure(fn: Callable, *args, params_argnum: int = 0, name: str = "model", collapse: bool = True,
+              **kwargs) -> dict:
+    """Trace fn(*args, **kwargs) and return its architecture as a JSON-ready dict: anchors ("nodes"), dataflow
+    between them ("edges"), the groups that scopes and scans make ("groups"), the taps, and totals. Arguments
+    may be arrays or `jax.ShapeDtypeStruct`s. `params_argnum` says which argument holds the weights; the
+    others are inputs. FLOPs count matmuls only (2 × multiply-adds), per call, all repeats included in totals.
+
+    collapse=True folds identical sibling groups whose names differ only by a number (layers written as a Python
+    loop under `jaxprobe.scope(f"layer{i}")`) into one group drawn once, as `scan` layers are. Each node lists
+    the jaxpr op behind each of its instances in "ops"."""
+    return _analyse(fn, args, params_argnum, name, collapse, kwargs)[0]
+
+
+# ---------------------------------------------------------------- recording a forward pass
+def _scan_counts(params, n_in) -> tuple[int, int]:
+    if "num_consts" in params:
+        return params["num_consts"], params["num_carry"]
+    groups = params["ft_in"].unpack()                     # JAX 0.12: a FlatTree of (consts, carry, xs)
+    return len(groups[0]), len(groups[1])
+
+
+def _eval(jaxpr, consts, args, flat: _Flat, hook, it: tuple = (), lens: tuple = ()):
+    """Evaluate a jaxpr eagerly, equation by equation, in the order `_flatten` saw them, calling
+    hook(op_index, iteration, inputs, outputs) on every flattened op. Scan bodies run one iteration at a time
+    (`iteration` is the linear index over nested scans), so each layer's values can be looked at."""
+    env = {}
+
+    def read(v):
+        return v.val if _is_lit(v) else env[v]
+
+    for v, c in zip(jaxpr.constvars, consts):
+        env[v] = c
+    for v, a in zip(jaxpr.invars, args):
+        env[v] = a
+    lin = 0
+    for i, n in zip(it, lens):
+        lin = lin * n + i
+    for e in jaxpr.eqns:
+        vals = [read(v) for v in e.invars]
+        name = e.primitive.name
+        if name == "scan":
+            body = e.params["jaxpr"]
+            inner, bconsts = (body, []) if hasattr(body, "eqns") else (body.jaxpr, list(body.consts))
+            nc, ncar = _scan_counts(e.params, len(vals))
+            cs, carry, xs = vals[:nc], list(vals[nc:nc + ncar]), vals[nc + ncar:]
+            n, ys = e.params["length"], {}
+            for k in (reversed(range(n)) if e.params.get("reverse") else range(n)):
+                out = _eval(inner, bconsts, [*cs, *carry, *(x[k] for x in xs)], flat, hook, (*it, k), (*lens, n))
+                carry, ys[k] = out[:ncar], out[ncar:]
+            outs = [*carry, *(jax.numpy.stack([ys[k][j] for k in range(n)]) for j in range(len(e.outvars) - ncar))]
+        else:
+            sub, sconsts = _subjaxpr(e)
+            if sub is not None and len(sub.invars) == len(e.invars) and len(sub.outvars) == len(e.outvars):
+                outs = _eval(sub, sconsts, vals, flat, hook, it, lens)
+            else:
+                bp = e.primitive.get_bind_params(e.params)
+                subfuns, bp = bp if isinstance(bp, tuple) else ((), bp)     # older JAX: (subfuns, params)
+                with getattr(getattr(e, "ctx", None), "manager", contextlib.nullcontext()):
+                    outs = e.primitive.bind(*subfuns, *vals, **bp)
+                outs = list(outs) if e.primitive.multiple_results else [outs]
+                if id(e) in flat.index:
+                    hook(flat.index[id(e)], lin, vals, outs)
+        for v, o in zip(e.outvars, outs):
+            if not _is_lit(v):
+                env[v] = o
+    return [read(v) for v in jaxpr.outvars]
+
+
+def _u8(a) -> str:
+    """float array in [0, 1] -> base64 of uint8 (the page decodes it with atob)."""
+    import base64
+    return base64.b64encode(np.clip(np.rint(np.asarray(a, np.float32) * 255), 0, 255).astype(np.uint8)
+                            .tobytes()).decode("ascii")
+
+
+def _rms_pos(x, tok_shape) -> np.ndarray:
+    """Per-position RMS of x when its leading axes are the token axes (batch row 0), else one overall RMS."""
+    x = np.asarray(x, np.float32)
+    k = len(tok_shape)
+    if x.ndim > k and tuple(x.shape[:k]) == tuple(tok_shape):
+        x = x.reshape(*tok_shape, -1)
+        x = x[0] if k == 2 else x
+        return np.sqrt((x * x).mean(-1))
+    return np.array([float(np.sqrt((x * x).mean()))]) if x.size else np.zeros(1)
+
+
+def record(fn: Callable, *args, params_argnum: int = 0, name: str = "model", collapse: bool = True,
+           decode: Callable[[int], str] | None = None, max_heads: int = 16, max_len: int = 128, top: int = 5,
+           **kwargs) -> dict:
+    """`structure`, plus a recording of one forward pass on real inputs, for `to_html` to animate.
+
+    The traced program runs op by op (scan bodies one layer at a time, eagerly: meant for one prompt, not a
+    benchmark), and at every block it keeps, per layer instance:
+
+    * "act": the RMS of the block's output at each token position (batch row 0), what the page shows as glow
+      and flow. Blocks whose output has no token axes get one overall value.
+    * "attn" for taps right after a softmax: the pattern, heads × query × key (up to max_heads and max_len).
+    * "active" for a weight matmul fed through relu, relu² or gelu: the fraction of its input units above zero.
+    * "write" for residual merges: RMS of each of its two inputs, so the page can show how much a block adds to
+      the stream it joins.
+
+    With `decode`, it also keeps the input tokens and the model's `top` predictions at each position (if the
+    output's last axis looks like a vocabulary). Values are stored as bytes of each block's maximum."""
+    st, closed, flat, _ = _analyse(fn, args, params_argnum, name, collapse, kwargs)
+    tok = [a for i, a in enumerate(args) if i != params_argnum][0]
+    tok_shape = tuple(np.shape(tok))
+    P = tok_shape[-1] if tok_shape else 1
+    want = {op: n for n in st["nodes"] for op in n["ops"]}
+    in_label = collections.defaultdict(str)
+    for e in st["edges"]:
+        in_label[e["dst"]] += " " + e["label"]
+    raw = collections.defaultdict(dict)                    # op index -> {iteration: summary}
+
+    def hook(i, lin, ins, outs):
+        n = want.get(i)
+        if n is None:
+            return
+        rec = {"act": _rms_pos(outs[0], tok_shape)}
+        lab = in_label[n["id"]]
+        o = np.asarray(outs[0], np.float32)
+        if "softmax" in lab and o.ndim >= 2 and o.shape[-1] == o.shape[-2]:
+            hp = o.reshape(-1, o.shape[-2], o.shape[-1])          # batch row 0's heads come first
+            rec["attn"] = hp[:max_heads, :max_len, :max_len]
+        if n["kind"] == "matmul" and any(t in lab for t in ("relu", "gelu")):
+            x = np.asarray(ins[0], np.float32)
+            rec["active"] = float((x > 0).mean())
+        if n["kind"] == "merge" and len(ins) == 2:
+            rec["write"] = [_rms_pos(x, tok_shape) for x in ins]
+        raw[i][lin] = rec
+
+    _eval(closed.jaxpr, closed.consts, jax.tree.leaves(args), flat, hook)
+
+    act = {}
+    for n in st["nodes"]:
+        seq = [raw[op][k] for op in n["ops"] for k in sorted(raw.get(op, {}))]
+        if not seq:
+            continue
+        a = np.stack([np.resize(r["act"], P) if r["act"].size > 1 else np.full(P, r["act"][0]) for r in seq])
+        mx = float(a.max()) or 1.0
+        entry = {"layers": len(seq), "positions": P, "max": mx, "act": _u8(a / mx),
+                 "per_position": bool(seq[0]["act"].size > 1)}
+        if "attn" in seq[0]:
+            at = np.stack([r["attn"] for r in seq])                         # (layers, heads, T, S)
+            entry["attn"], entry["attn_shape"] = _u8(at), list(at.shape)
+        if "active" in seq[0]:
+            entry["active"] = [round(r["active"], 4) for r in seq]
+        if "write" in seq[0]:
+            w = np.stack([np.stack(r["write"]) for r in seq])               # (layers, 2, P)
+            wmx = float(w.max()) or 1.0
+            entry["write"], entry["write_max"] = _u8(w / wmx), wmx
+        act[n["id"]] = entry
+    st["activity"] = {"kind": "forward", "nodes": act, "positions": P}
+    if decode is not None:
+        ids = np.asarray(tok).reshape(-1, P)[0]
+        st["activity"]["tokens"] = [decode(int(t)) for t in ids]
+        out = jax.tree.leaves(core.run(fn, *args, **kwargs)[0])[0]
+        o = np.asarray(out, np.float32)
+        if o.ndim >= 2 and o.shape[-1] > 1 and o.reshape(-1, o.shape[-1]).shape[0] >= P:
+            lg = o.reshape(-1, P, o.shape[-1])[0]
+            pr = np.exp(lg - lg.max(-1, keepdims=True))
+            pr /= pr.sum(-1, keepdims=True)
+            idx = np.argsort(-pr, -1)[:, :top]
+            st["activity"]["predictions"] = [[[decode(int(j)), round(float(pr[p, j]), 4)] for j in idx[p]]
+                                             for p in range(P)]
+    return st
 
 
 _DIGITS = re.compile(r"\d+")
@@ -535,10 +697,11 @@ _PAGE = r"""<!doctype html>
 @media (prefers-color-scheme:dark){:root{--bg:#161614;--fg:#ecebe6;--muted:#9c9a92;--line:#3a3935;--panel:#1f1f1c;
  --matmul:#7aa4e0;--lookup:#b394dd;--scale:#cbbd8a;--bias:#cbbd8a;--mix:#e98d68;--merge:#5cc4a2;--tap:#aaa;--op:#e07aab;
  --io:#ecebe6;--group:#24231f}}
-*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg);
+ display:flex;flex-direction:column;height:100vh}
 header{padding:14px 20px;border-bottom:1px solid var(--line);display:flex;gap:24px;align-items:baseline;flex-wrap:wrap}
 h1{font-size:18px;margin:0}.stat{color:var(--muted)}.stat b{color:var(--fg);font-variant-numeric:tabular-nums}
-main{display:grid;grid-template-columns:1fr 340px;height:calc(100vh - 56px)}
+main{display:grid;grid-template-columns:1fr 360px;flex:1;min-height:0}
 #wrap{overflow:auto;position:relative}svg{display:block}
 aside{border-left:1px solid var(--line);background:var(--panel);padding:16px;overflow:auto}
 aside h2{font-size:15px;margin:0 0 8px}aside table{border-collapse:collapse;width:100%}
@@ -553,9 +716,28 @@ aside td{padding:3px 0;vertical-align:top}aside td:first-child{color:var(--muted
 #tip{position:fixed;pointer-events:none;background:var(--panel);border:1px solid var(--line);padding:6px 8px;
  border-radius:6px;font-size:12px;display:none;max-width:320px}
 code{font:12px ui-monospace,monospace}
+#bar{display:none;padding:8px 20px;border-bottom:1px solid var(--line);gap:14px;align-items:center;flex-wrap:wrap}
+#bar button{font:inherit;padding:3px 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel);
+ color:var(--fg);cursor:pointer}#bar input[type=range]{width:180px}
+#toks{display:flex;flex-wrap:wrap;gap:2px;max-height:56px;overflow:auto;flex:1;min-width:200px}
+.tk{font:12px ui-monospace,monospace;padding:1px 4px;border-radius:4px;cursor:pointer;white-space:pre;
+ border:1px solid transparent}.tk:hover{border-color:var(--line)}.tk.on{background:var(--fg);color:var(--bg)}
+#pred{color:var(--muted);font-size:12px;width:100%}#pred b{color:var(--fg)}
+.glow{pointer-events:none;transition:fill-opacity .15s}.node.dim{opacity:.45}
+.pulse{pointer-events:none}canvas{display:block;margin:6px 0;image-rendering:pixelated;cursor:crosshair}
+.hb{font:11px ui-monospace,monospace;padding:1px 6px;margin:0 2px 2px 0;border:1px solid var(--line);
+ border-radius:4px;background:var(--panel);color:var(--fg);cursor:pointer}.hb.on{background:var(--fg);color:var(--bg)}
+.bars{display:flex;align-items:flex-end;gap:1px;height:46px;margin:6px 0}.bars div{flex:1;background:var(--fg);opacity:.6}
+.bars div.cur{opacity:1;background:var(--mix)}
 </style></head><body>
 <header><h1 id="title"></h1><span class="stat">parameters <b id="np"></b></span>
 <span class="stat">FLOPs per call <b id="nf"></b></span><span class="stat">blocks <b id="nb"></b></span></header>
+<div id="bar"><button id="play">▶ play</button><span class="stat">layer <b id="lyr"></b></span>
+<input type="range" id="slide" min="0" value="0"><select id="speed"><option value="600">slow</option>
+<option value="260" selected>normal</option><option value="90">fast</option></select>
+<label class="stat" title="log scale shows ordinary activity next to rare huge values (massive activations)">
+<input type="checkbox" id="logs" checked> log scale</label>
+<span class="tk on" id="allp">all positions</span><div id="toks"></div><div id="pred"></div></div>
 <main><div id="wrap"><svg id="svg"></svg></div>
 <aside id="side"><h2>Select a block</h2><p class="stat">Click any block for its weight, shapes, FLOPs and taps.
 Hover an edge for the operations along it.</p><div class="legend" id="legend"></div></aside></main>
@@ -625,6 +807,7 @@ let sel=null;
 for(const n of N){const G=mk("g",{class:"node",transform:`translate(${X(n.id)},${Y(n.id)})`});
  const col=n.kind==="input"||n.kind==="output"?"var(--io)":`var(--${n.kind})`;
  mk("rect",{width:W,height:H,rx:n.kind==="merge"?20:6,fill:"var(--panel)",stroke:col},G);
+ n.glow=mk("rect",{class:"glow",x:1.5,y:1.5,width:W-3,height:H-3,rx:n.kind==="merge"?18:5,fill:col,"fill-opacity":0},G);
  mk("text",{x:10,y:17},G).textContent=n.label.length>18?n.label.slice(0,17)+"…":n.label;
  mk("text",{x:10,y:31,class:"sub"},G).textContent=(KIND[n.kind]||n.kind)+(n.taps.length&&n.kind!=="tap"?" · tap":"");
  n.el=G;G.addEventListener("click",()=>select(n))}
@@ -639,6 +822,102 @@ function select(n){if(sel)sel.el.classList.remove("sel");sel=n;n.el.classList.ad
  const io=(l,arr,k)=>arr.length?`<p class="stat" style="margin:10px 0 4px">${l}</p>`+arr.map(e=>`<div>${esc(N[e[k]].label)}
   <span class="stat">${esc(e.label||"")}</span></div>`).join(""):"";
  $("#side").innerHTML=`<h2>${esc(n.label)}</h2><table>${r.map(([a,b])=>`<tr><td>${a}</td><td>${b}</td></tr>`).join("")}</table>`
-  +io("from",ins[n.id],"src")+io("to",outs[n.id],"dst")}
+  +`<div id="actp"></div>`+io("from",ins[n.id],"src")+io("to",outs[n.id],"dst");if(window.actPanel)actPanel(n)}
+
+// ---------------------------------------------------------------- recorded forward pass (viz.record)
+const A=S.activity;
+if(A){
+const b64=s=>{const b=atob(s),u=new Uint8Array(b.length);for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u};
+const AN={};for(const id in A.nodes){const a=A.nodes[id];AN[id]=Object.assign({},a,{actU:b64(a.act),
+ attnU:a.attn?b64(a.attn):null,writeU:a.write?b64(a.write):null})}
+const P=A.positions;let posSel=-1,head=0;
+const has=n=>!!AN[n.id];
+// display scale: log1p(v·K)/log1p(K), K = a block's max over its median, so a few huge values (massive
+// activations) don't hide the rest; K≈1 (no outliers) is close to linear
+for(const id in AN){const u=Array.from(AN[id].actU).filter(x=>x>0).sort((a,b)=>a-b);
+ const med=u.length?u[u.length>>1]/255:1;AN[id].K=Math.max(1,1/Math.max(med,1/255)-1)}
+const disp=(a,v)=>$("#logs").checked&&a.K>1.5?Math.log1p(v*a.K)/Math.log1p(a.K):v;
+const raw=(id,i)=>{const a=AN[id];i=Math.max(0,Math.min(i,a.layers-1));const o=i*a.positions;
+ if(posSel<0||!a.per_position){let s=0;for(let p=0;p<a.positions;p++)s+=a.actU[o+p];return s/a.positions/255}
+ return a.actU[o+Math.min(posSel,a.positions-1)]/255};
+const val=(id,i)=>disp(AN[id],raw(id,i));
+// timeline: rows before the repeated layers fire once, the repeated rows once per layer, then the rest
+const isLoop=n=>has(n)&&AN[n.id].layers>1,loopN=N.filter(isLoop);
+const loopL=loopN.length?Math.max(...loopN.map(n=>AN[n.id].layers)):1;
+const rmin=loopN.length?Math.min(...loopN.map(n=>layer[n.id])):nL,rmax=loopN.length?Math.max(...loopN.map(n=>layer[n.id])):nL-1;
+const steps=[];for(let r=0;r<rmin&&r<nL;r++)steps.push({r,i:0,ph:0});
+if(loopN.length)for(let i=0;i<loopL;i++)for(let r=rmin;r<=rmax;r++)steps.push({r,i,ph:1});
+for(let r=rmax+1;r<nL;r++)steps.push({r,i:0,ph:2});
+const phase=n=>isLoop(n)?1:(layer[n.id]<rmin?0:2);
+let k=steps.length-1,timer=null;
+// which instance of n has fired by step k (-1: not yet)
+function fired(n){const s=steps[k],r=layer[n.id];
+ if(isLoop(n)){const sc=i=>Math.floor(i*AN[n.id].layers/loopL);if(s.ph===0)return -1;if(s.ph===2)return AN[n.id].layers-1;
+  return r<=s.r?sc(s.i):(s.i?sc(s.i-1):-1)}
+ const ph=phase(n);return (s.ph>ph||(s.ph===ph&&r<=s.r))?0:-1}
+const curLayer=()=>{const s=steps[k];return s.ph===0?0:s.ph===2?loopL-1:s.i};
+function render(){for(const n of N){const f=fired(n);n.el.classList.toggle("dim",f<0);
+  n.glow.setAttribute("fill-opacity",f<0||!has(n)?0:(0.08+0.7*val(n.id,f)).toFixed(3))}
+ $("#lyr").textContent=`${curLayer()+1} / ${loopL}`;$("#slide").value=curLayer();
+ if(sel)actPanel(sel);showPred()}
+function pulse(e,v,dur){const path=e.el,len=path.getTotalLength(),n=N[e.src];
+ const col=n.kind==="input"||n.kind==="output"?"var(--io)":`var(--${n.kind})`;
+ const c=mk("circle",{class:"pulse",r:(2+5*v).toFixed(1),fill:col,"fill-opacity":.85}),t0=performance.now();
+ const f=t=>{const u=Math.min(1,(t-t0)/dur),p=path.getPointAtLength(u*len);c.setAttribute("cx",p.x);c.setAttribute("cy",p.y);
+  u<1?requestAnimationFrame(f):c.remove()};requestAnimationFrame(f)}
+function step(){k=(k+1)%steps.length;const s=steps[k],dur=+$("#speed").value;
+ for(const n of N)if(layer[n.id]===s.r&&phase(n)===s.ph&&(!has(n)||isLoop(n)===(s.ph===1))){
+  const v=has(n)?val(n.id,fired(n)):0.4;for(const e of outs[n.id])pulse(e,v,dur*0.95)}
+ render();timer=setTimeout(step,k===steps.length-1?dur*5:dur)}
+function stop(){clearTimeout(timer);timer=null;$("#play").textContent="▶ play"}
+$("#play").onclick=()=>{if(timer)stop();else{$("#play").textContent="⏸ pause";if(k===steps.length-1)k=-1;step()}};
+const sl=$("#slide");sl.max=loopL-1;sl.oninput=()=>{stop();const i=+sl.value;
+ const j=steps.findIndex(s=>s.ph===1&&s.i===i&&s.r===rmax);k=j<0?steps.length-1:j;render()};
+// token positions
+const setPos=p=>{posSel=p;document.querySelectorAll(".tk").forEach(t=>t.classList.toggle("on",+t.dataset.p===p));
+ $("#allp").classList.toggle("on",p<0);render()};
+$("#allp").dataset.p=-1;$("#allp").onclick=()=>setPos(-1);
+const toks=A.tokens||[...Array(P)].map((_,i)=>String(i));
+toks.forEach((t,i)=>{const sp=document.createElement("span");sp.className="tk";sp.dataset.p=i;
+ sp.textContent=t.replace(/\n/g,"⏎")||"·";sp.title="position "+i;sp.onclick=()=>setPos(i);$("#toks").appendChild(sp)});
+function showPred(){const pr=A.predictions;if(!pr){$("#pred").textContent="";return}
+ const p=posSel<0?P-1:posSel;$("#pred").innerHTML=`after <b>${esc(toks[p])}</b> (position ${p}) the model predicts: `+
+  pr[p].map(([t,q])=>`<b>${esc(t.replace(/\n/g,"⏎"))}</b> ${(100*q).toFixed(1)}%`).join(" · ")}
+$("#bar").style.display="flex";$("#logs").onchange=()=>render();
+// side panel: the selected block's activity
+function heat(cv,rowsN,colsN,get,cur,curCol,cell){cv.width=colsN*cell;cv.height=rowsN*cell;const g=cv.getContext("2d");
+ const fg=getComputedStyle(document.body).color;g.fillStyle=fg;
+ for(let r=0;r<rowsN;r++)for(let c=0;c<colsN;c++){g.globalAlpha=Math.max(0.02,get(r,c));g.fillRect(c*cell,r*cell,cell,cell)}
+ g.globalAlpha=1;g.strokeStyle=getComputedStyle(document.documentElement).getPropertyValue("--mix");g.lineWidth=2;
+ if(cur>=0)g.strokeRect(1,cur*cell+1,colsN*cell-2,cell-2);if(curCol>=0)g.strokeRect(curCol*cell+1,1,cell-2,rowsN*cell-2)}
+window.actPanel=n=>{const box=$("#actp");if(!box)return;const a=AN[n.id];
+ if(!a){box.innerHTML=n.kind==="output"&&A.predictions?`<p class="stat">Top predictions are in the bar above; pick a token.</p>`:"";return}
+ const f=fired(n),li=f<0?0:f,v=raw(n.id,li)*a.max;
+ let h=`<p class="stat" style="margin:12px 0 2px">activity${a.layers>1?` · layer ${li+1} of ${a.layers}`:""}${posSel>=0&&a.per_position?` · position ${posSel}`:" · mean over positions"}</p>
+  <div>RMS of the output <b>${v.toPrecision(3)}</b> <span class="stat">(max ${a.max.toPrecision(3)})</span></div>`;
+ if(a.write){const o=li*2*a.positions,m=t=>{if(posSel>=0)return a.writeU[o+t*a.positions+posSel]/255*a.write_max;
+   let s=0;for(let p=0;p<a.positions;p++)s+=a.writeU[o+t*a.positions+p];return s/a.positions/255*a.write_max};
+  const x=m(0),y=m(1),sm=Math.min(x,y),lg=Math.max(x,y);
+  h+=`<div>inputs: RMS <b>${lg.toPrecision(3)}</b> (stream) + <b>${sm.toPrecision(3)}</b> (branch): the branch adds
+   <b>${(100*sm/lg).toFixed(0)}%</b> of the stream's size</div>`}
+ if(a.active)h+=`<p class="stat" style="margin:10px 0 0">units above zero going in, per layer</p><div class="bars">${a.active.map((q,i)=>
+  `<div class="${i===li?"cur":""}" style="height:${(100*q).toFixed(0)}%" title="layer ${i+1}: ${(100*q).toFixed(1)}%"></div>`).join("")}</div>
+  <div>layer ${li+1}: <b>${(100*a.active[li]).toFixed(1)}%</b> of units active</div>`;
+ if(a.per_position&&(a.layers>1||a.positions>1))h+=`<p class="stat" style="margin:10px 0 0">layer × position (click to jump)</p><canvas id="hm"></canvas>`;
+ else if(a.layers>1)h+=`<div class="bars">${[...Array(a.layers)].map((_,i)=>`<div class="${i===li?"cur":""}"
+  style="height:${(100*val(n.id,i)).toFixed(0)}%"></div>`).join("")}</div>`;
+ if(a.attnU){const [Lx,Hh,T,Sx]=a.attn_shape;head=Math.min(head,Hh-1);
+  h+=`<p class="stat" style="margin:10px 0 2px">attention pattern, layer ${li+1}, head ${head+1} (row: query, column: key)</p>
+   <div>${[...Array(Hh)].map((_,i)=>`<button class="hb ${i===head?"on":""}" data-h="${i}">${i+1}</button>`).join("")}</div><canvas id="am"></canvas>`}
+ box.innerHTML=h;
+ const hm=$("#hm");if(hm){const cell=Math.max(2,Math.min(12,Math.floor(320/a.positions)));
+  heat(hm,a.layers,a.positions,(r,c)=>disp(a,a.actU[r*a.positions+c]/255),li,posSel,cell);
+  hm.onclick=ev=>{const r=Math.floor(ev.offsetY/cell),c=Math.floor(ev.offsetX/cell);stop();
+   const j=steps.findIndex(s=>s.ph===1&&s.i===Math.floor(r*loopL/a.layers)&&s.r===rmax);if(j>=0)k=j;setPos(c)}}
+ const am=$("#am");if(am){const [Lx,Hh,T,Sx]=a.attn_shape,cell=Math.max(2,Math.min(10,Math.floor(320/Sx)));
+  const off=(Math.min(li,Lx-1)*Hh+head)*T*Sx;heat(am,T,Sx,(r,c)=>a.attnU[off+r*Sx+c]/255,posSel<T?posSel:-1,-1,cell);
+  document.querySelectorAll(".hb").forEach(b=>b.onclick=()=>{head=+b.dataset.h;actPanel(n)})}};
+render();
+}
 </script></body></html>
 """
