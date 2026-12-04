@@ -138,6 +138,9 @@ Both mistakes raise `TapError` rather than returning wrong or leaked values.
   via `lens.stats`). `generate` writes tokens with a jitted loop, then records the whole sequence once (a causal
   model's position p is exactly what it computed when it chose token p + 1), and the page plays the generation
   token by token: the layers sweep at each new position while the lens column shows the guess forming.
+  `training` attaches per-layer metrics logged during training (`monitor.JsonlWriter` logs, or flat
+  "resid.rms"-style keys) to the blocks whose taps they were measured at, and the page plays them over steps,
+  with the loss curve and a layer × step heatmap per metric.
 - **planned for sae**: export to the SAELens / Gemma Scope layout.
 
 ## Checked on a real model
@@ -161,7 +164,7 @@ On SmolLM2-135M (float32, AMD RX 7600 XT, JAX 0.12.1 on ROCm), with taps added t
     from 0.94 to 0.23. Removing 30 random active features leaves it at 0.94.
   - The exported JSON opens in circuit-tracer's viewer.
 
-`viz.structure` on three real model codes, from abstract shapes (no weights loaded):
+0.9.0, `viz.structure` on three real model codes, from abstract shapes (no weights loaded):
 
 - learn-jax's Llama code with SmolLM2-135M's config: 134,515,008 parameters, the published count. It shows
   grouped-query attention (`wk` and `wv` 576 → 192 against `wq` 576 → 576), rotary on q and k, softmax into the
@@ -177,7 +180,11 @@ tokens through 30 layers in 1.6 s, a 75 kB page; it predicts " Berlin" (85%). Th
 two massive activations at the first token (RMS 805 against single digits elsewhere), the outliers the log
 scale is for. `viz.generate` with the logit lens continues it as " Berlin. The capital of Italy is Rome. The"
 (10 tokens, 3.2 s, a 242 kB page). The lens at "is" stays on punctuation through the middle layers, says
-" city" at layers 28–29 and " Berlin" only at the last. In the tests, every recorded value matches jaxprobe's own captures to one quantisation step, and
+" city" at layers 28–29 and " Berlin" only at the last.
+
+`viz.training` on smallrun's monitor logs (residual-stream health every 250 steps, 12 layers): in the run at
+AdamW lr 2.4e-3, which barely learned, the last layer's largest |x| reaches 21,600 with up to 19 outlier
+dimensions from the first steps; in the Muon run at 0.005 (its best) it stays under 480 with none. In the tests, every recorded value matches jaxprobe's own captures to one quantisation step, and
 the op-by-op interpreter reproduces the model's output.
 
 0.8.0, `io.diff` on a published weight-space-programming edit. Takehi et al.'s

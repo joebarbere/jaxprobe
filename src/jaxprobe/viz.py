@@ -36,7 +36,7 @@ import numpy as np
 from . import core
 from . import lens as _lens
 
-__all__ = ["generate", "record", "structure", "summary", "to_html"]
+__all__ = ["generate", "record", "structure", "summary", "to_html", "training"]
 
 # Ops that only move or retype data: a weight passed through them is still that weight.
 _LAYOUT = {"convert_element_type", "reshape", "transpose", "broadcast_in_dim", "squeeze", "expand_dims", "copy",
@@ -652,6 +652,64 @@ def generate(fn: Callable, params, prompt, n_new: int, *, decode: Callable[[int]
     return st
 
 
+# ---------------------------------------------------------------- training timelines
+def training(st: dict, rows: Sequence[dict], *, scalars: Sequence[str] = ("loss",), step_key: str = "step") -> dict:
+    """Attach per-layer metrics logged during training to a structure, for a page that plays them over steps.
+
+    `rows` are log records, e.g. `jaxprobe.monitor.read_jsonl(path)`. Two layouts are read: jaxprobe's
+    `JsonlWriter` ({"step", "metrics": {"layers.resid": {"rms": [one per layer], ...}}}) and flat keys
+    ("resid.rms": [one per layer], as smallrun logs them). Each metric goes to the block whose tap it was
+    measured at (a tap named "resid" matches "layers.resid"); `scalars` (e.g. the loss) are kept as curves.
+    Returns `st` with a "training" section; metrics whose tap matches no block are listed under "unmatched"."""
+    def series(row):
+        out = {}
+        for tap, d in (row.get("metrics") or {}).items():
+            if isinstance(d, dict):
+                for m, v in d.items():
+                    out[(tap, m)] = v
+        for k, v in row.items():
+            if k != "metrics" and isinstance(v, list) and "." in k:
+                tap, m = k.rsplit(".", 1)
+                out[(tap, m)] = v
+        return out
+
+    rows = [r for r in rows if step_key in r]
+    if not rows:
+        raise ValueError(f"no rows with {step_key!r}")
+    per = [series(r) for r in rows]
+    keys = sorted({k for s in per for k in s})
+
+    def node_for(tap):
+        for n in st["nodes"]:
+            if any(t == tap or t.endswith("." + tap) or _canon(t) == _canon(tap) for t in n["taps"]):
+                return n
+        return None
+
+    metrics, unmatched = [], []
+    for tap, m in keys:
+        n = node_for(tap)
+        vals = [s.get((tap, m)) for s in per]
+        width = max((len(v) for v in vals if isinstance(v, list)), default=0)
+        if n is None or width == 0:
+            unmatched.append(f"{tap}.{m}")
+            continue
+        a = np.full((len(rows), width), np.nan, np.float64)
+        for i, v in enumerate(vals):
+            if isinstance(v, list):
+                a[i, :len(v)] = [np.nan if x is None else x for x in v]
+        ok = np.isfinite(a)
+        lo, hi = (float(a[ok].min()), float(a[ok].max())) if ok.any() else (0.0, 1.0)
+        norm = np.where(ok, (a - lo) / ((hi - lo) or 1.0), 0.0)
+        metrics.append({"node": n["id"], "tap": tap, "metric": m, "layers": width, "min": lo, "max": hi,
+                        "values": _u8(norm), "missing": int((~ok).sum())})
+    st["training"] = {"steps": [r[step_key] for r in rows],
+                      "scalars": {s: [r.get(s) for r in rows] for s in scalars if any(s in r for r in rows)},
+                      "metrics": metrics, "unmatched": unmatched}
+    if any("tokens" in r for r in rows):
+        st["training"]["tokens"] = [r.get("tokens") for r in rows]
+    return st
+
+
 _DIGITS = re.compile(r"\d+")
 
 
@@ -789,6 +847,9 @@ code{font:12px ui-monospace,monospace}
 .tk{font:12px ui-monospace,monospace;padding:1px 4px;border-radius:4px;cursor:pointer;white-space:pre;
  border:1px solid transparent}.tk:hover{border-color:var(--line)}.tk.on{background:var(--fg);color:var(--bg)}
 #pred{color:var(--muted);font-size:12px;width:100%}#pred b{color:var(--fg)}
+#tbar{display:none;padding:8px 20px;border-bottom:1px solid var(--line);gap:14px;align-items:center;flex-wrap:wrap}
+#tbar button{font:inherit;padding:3px 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel);
+ color:var(--fg);cursor:pointer}#tbar canvas{margin:0;cursor:pointer}
 .glow{pointer-events:none;transition:fill-opacity .15s}.node.dim{opacity:.45}
 .pulse{pointer-events:none}canvas{display:block;margin:6px 0;image-rendering:pixelated;cursor:crosshair}
 .hb{font:11px ui-monospace,monospace;padding:1px 6px;margin:0 2px 2px 0;border:1px solid var(--line);
@@ -807,6 +868,10 @@ code{font:12px ui-monospace,monospace}
 <label class="stat" title="log scale shows ordinary activity next to rare huge values (massive activations)">
 <input type="checkbox" id="logs" checked> log scale</label>
 <span class="tk on" id="allp">all positions</span><div id="toks"></div><div id="pred"></div></div>
+<div id="tbar"><button id="tplay">▶ play</button><span class="stat">step <b id="tstep"></b></span>
+<input type="range" id="tslide" min="0" value="0"><select id="tmetric"></select>
+<span class="stat">layer <b id="tlyr"></b></span><input type="range" id="tlayer" min="0" value="0" style="width:120px">
+<canvas id="tloss" width="260" height="40" title="loss"></canvas><span class="stat" id="tlossv"></span></div>
 <main><div id="wrap"><svg id="svg"></svg></div>
 <aside><div id="lensbox"></div><div id="side"><h2>Select a block</h2><p class="stat">Click any block for its weight,
 shapes, FLOPs and taps. Hover an edge for the operations along it.</p><div class="legend" id="legend"></div></div>
@@ -1007,6 +1072,54 @@ window.actPanel=n=>{const box=$("#actp");if(!box)return;const a=AN[n.id];
   document.querySelectorAll(".hb").forEach(b=>b.onclick=()=>{head=+b.dataset.h;actPanel(n)})}};
 if(GEN)k=0;
 render();
+}
+
+// ---------------------------------------------------------------- training timeline (viz.training)
+const TR=S.training;
+if(TR&&!S.activity){
+const b64t=s=>{const b=atob(s),u=new Uint8Array(b.length);for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u};
+const M=TR.metrics.map(m=>Object.assign({},m,{u:b64t(m.values)})),nS=TR.steps.length;
+const names=[...new Set(M.map(m=>m.metric))];let t=nS-1,ly=0,ttimer=null;
+$("#tmetric").innerHTML=names.map(x=>`<option>${esc(x)}</option>`).join("");
+const maxL=Math.max(1,...M.map(m=>m.layers));$("#tlayer").max=maxL-1;$("#tslide").max=nS-1;
+const mv=(m,s,l)=>m.u[s*m.layers+Math.min(l,m.layers-1)]/255;                // 0..1 within the metric's range
+const real=(m,s,l)=>m.min+mv(m,s,l)*(m.max-m.min);
+const loss=TR.scalars.loss;
+function drawLoss(){const cv=$("#tloss");if(!loss){cv.style.display="none";return}const g=cv.getContext("2d"),W=cv.width,Hh=cv.height;
+ g.clearRect(0,0,W,Hh);const v=loss.filter(x=>x!=null),lo=Math.min(...v),hi=Math.max(...v);
+ g.strokeStyle=getComputedStyle(document.body).color;g.lineWidth=1.2;g.beginPath();
+ loss.forEach((x,i)=>{if(x==null)return;const X=i/(nS-1||1)*(W-4)+2,Y=Hh-3-(x-lo)/((hi-lo)||1)*(Hh-6);i?g.lineTo(X,Y):g.moveTo(X,Y)});g.stroke();
+ const X=t/(nS-1||1)*(W-4)+2;g.strokeStyle=getComputedStyle(document.documentElement).getPropertyValue("--mix");g.beginPath();
+ g.moveTo(X,0);g.lineTo(X,Hh);g.stroke();$("#tlossv").textContent=loss[t]!=null?"loss "+loss[t].toFixed(3):""}
+$("#tloss").onclick=ev=>{tstop();t=Math.round(ev.offsetX/$("#tloss").width*(nS-1));trender()};
+function trender(){const met=$("#tmetric").value;
+ $("#tstep").textContent=TR.steps[t].toLocaleString()+(TR.tokens?` · ${fmt(TR.tokens[t])} tokens`:"");$("#tslide").value=t;
+ $("#tlyr").textContent=`${ly+1} / ${maxL}`;$("#tlayer").value=ly;
+ for(const n of N){const m=M.find(x=>x.node===n.id&&x.metric===met);
+  n.glow.setAttribute("fill-opacity",m?(0.08+0.75*mv(m,t,ly)).toFixed(3):0)}
+ drawLoss();if(sel)tpanel(sel)}
+function tstep(){t=(t+1)%nS;trender();ttimer=setTimeout(tstep,t===nS-1?1500:180)}
+function tstop(){clearTimeout(ttimer);ttimer=null;$("#tplay").textContent="▶ play"}
+$("#tplay").onclick=()=>{if(ttimer)tstop();else{$("#tplay").textContent="⏸ pause";if(t===nS-1)t=-1;tstep()}};
+$("#tslide").oninput=()=>{tstop();t=+$("#tslide").value;trender()};
+$("#tlayer").oninput=()=>{ly=+$("#tlayer").value;trender()};$("#tmetric").onchange=trender;
+function theat(cv,m){const cell=Math.max(3,Math.min(14,Math.floor(320/nS))),rh=Math.max(4,Math.min(12,Math.floor(200/m.layers)));
+ cv.width=nS*cell;cv.height=m.layers*rh;const g=cv.getContext("2d"),fg=getComputedStyle(document.body).color;g.fillStyle=fg;
+ for(let l=0;l<m.layers;l++)for(let s=0;s<nS;s++){g.globalAlpha=Math.max(0.03,mv(m,s,l));g.fillRect(s*cell,l*rh,cell,rh)}
+ g.globalAlpha=1;g.strokeStyle=getComputedStyle(document.documentElement).getPropertyValue("--mix");g.lineWidth=2;
+ g.strokeRect(t*cell+1,1,cell-2,m.layers*rh-2);g.strokeRect(1,Math.min(ly,m.layers-1)*rh+1,nS*cell-2,rh-2);
+ cv.onclick=ev=>{tstop();t=Math.min(nS-1,Math.floor(ev.offsetX/cell));ly=Math.min(m.layers-1,Math.floor(ev.offsetY/rh));trender()}}
+window.tpanel=n=>{const box=$("#actp");if(!box)return;const ms=M.filter(m=>m.node===n.id);
+ if(!ms.length){box.innerHTML="";return}
+ box.innerHTML=`<p class="stat" style="margin:12px 0 2px">logged during training · rows: layers, columns: steps</p>`+
+  ms.map((m,i)=>`<div style="margin-top:8px"><b>${esc(m.metric)}</b> at layer ${Math.min(ly,m.layers-1)+1}, step
+   ${TR.steps[t].toLocaleString()}: <b>${real(m,t,ly).toPrecision(4)}</b> <span class="stat">(range ${m.min.toPrecision(3)}
+   – ${m.max.toPrecision(3)})</span></div><canvas id="th${i}"></canvas>`).join("");
+ ms.forEach((m,i)=>theat($("#th"+i),m))};
+window.actPanel=n=>tpanel(n);
+if(TR.unmatched.length)$("#legend").insertAdjacentHTML("afterend",`<p class="stat">not matched to a block:
+ ${TR.unmatched.map(esc).join(", ")}</p>`);
+$("#tbar").style.display="flex";trender();
 }
 </script></body></html>
 """

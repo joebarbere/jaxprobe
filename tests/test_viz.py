@@ -256,3 +256,31 @@ def test_generate_matches_greedy_decoding_and_the_lens():
     assert a["lens"]["top"][4][2][0][0] == str(want)
     final = int(jnp.argmax(m(p, jnp.asarray(seq))[4]))
     assert a["lens"]["top"][4][-1][0][0] == str(final)                   # the last layer's lens is the model
+
+
+# ---------------------------------------------------------------- training
+def test_training_reads_both_log_layouts(tmp_path):
+    from jaxprobe import monitor
+    st = viz.structure(_model(), _params(), jnp.arange(T))
+    rms = np.arange(4 * L, dtype=float).reshape(4, L)
+    with monitor.JsonlWriter(tmp_path / "m.jsonl") as w:                  # jaxprobe's own layout
+        for i in range(4):
+            w.write(100 * (i + 1), {"layers.resid": {"rms": rms[i]}, "layers.nowhere": {"x": [1.0] * L}}, loss=5 - i)
+    a = viz.training(st, monitor.read_jsonl(tmp_path / "m.jsonl"))["training"]
+    flat = [{"step": 100 * (i + 1), "loss": 5 - i, "resid.rms": rms[i].tolist(), "tokens": 10 * i} for i in range(4)]
+    b = viz.training(viz.structure(_model(), _params(), jnp.arange(T)), flat)["training"]
+    for tr in (a, b):
+        assert tr["steps"] == [100, 200, 300, 400] and tr["scalars"]["loss"] == [5, 4, 3, 2]
+        (m,) = [m for m in tr["metrics"] if m["metric"] == "rms"]
+        assert st["nodes"][m["node"]]["taps"] == ["layers.resid"] and m["layers"] == L
+        assert (m["min"], m["max"]) == (0.0, 4 * L - 1.0)
+        np.testing.assert_allclose(_u8(m["values"], (4, L)) * (m["max"] - m["min"]) + m["min"], rms, atol=0.1)
+    assert a["unmatched"] == ["layers.nowhere.x"] and b["tokens"] == [0, 10, 20, 30]
+
+
+def test_training_page(tmp_path):
+    st = viz.training(viz.structure(_model(), _params(), jnp.arange(T)),
+                      [{"step": s, "loss": 1.0, "resid.rms": [1.0, None, 2.0]} for s in (1, 2)])
+    assert st["training"]["metrics"][0]["missing"] == 2                  # None (a NaN in the log) is kept missing
+    page = viz.to_html(tmp_path / "t.html", st).read_text()
+    assert '"training":' in page and 'id="tplay"' in page
