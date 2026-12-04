@@ -132,12 +132,42 @@ def test_a_loss_is_not_a_residual_merge():
     assert any(e["label"] == "log-sum-exp" for e in st["edges"])
 
 
-def test_scope_loop_groups_each_layer():
-    st = viz.structure(_model(scope_loop=True), _params(), jnp.arange(T))
-    assert [g["path"] for g in st["groups"]] == [f"layer{i}" for i in range(L)]
-    assert all(n["repeat"] == 1 for n in st["nodes"])
-    assert len(_labels(st, kind="merge")) == 2 * L
-    assert st["taps"][:3] == ["embed", "layer0.attn", "layer0.attn_out"]
+def test_a_python_loop_of_layers_collapses_like_a_scan():
+    p, t = _params(), jnp.arange(T)
+    loop = viz.structure(_model(scope_loop=True), p, t)
+    scan = viz.structure(_model(), p, t)
+    assert [g["path"] for g in loop["groups"]] == ["layer0–2"] and loop["groups"][0]["repeat"] == L
+    key = lambda st: [(n["kind"], n["label"], n["repeat"], n["out_shape"]) for n in st["nodes"]]
+    assert key(loop) == key(scan)
+    assert [(e["src"], e["dst"], e["label"]) for e in loop["edges"]] == [(e["src"], e["dst"], e["label"])
+                                                                       for e in scan["edges"]]
+    assert {k: loop["totals"][k] for k in ("params", "flops", "anchors")} == \
+        {k: scan["totals"][k] for k in ("params", "flops", "anchors")}   # "ops" differs: the loop is unrolled
+    qkv = next(n for n in loop["nodes"] if n["label"] == "qkv")
+    assert len(qkv["ops"]) == L and len(set(qkv["ops"])) == L       # one jaxpr op per layer, in order
+    assert "layer#.attn_out" in next(n for n in loop["nodes"] if n["label"] == "o")["taps"]
+    flat = viz.structure(_model(scope_loop=True), p, t, collapse=False)
+    assert [g["path"] for g in flat["groups"]] == [f"layer{i}" for i in range(L)]
+    assert len(_labels(flat, kind="merge")) == 2 * L
+
+
+def test_linear_attention_and_routing_ops():
+    def model(p, t):
+        x = p["wte"][t]
+        q, k, v = (jax.nn.elu(x @ p[n]) + 1 for n in ("wq", "wk", "wv"))
+        a = jnp.tril(q @ k.T) @ v                                      # causal linear attention: no softmax
+        gate = x @ p["router"]
+        _, top = jax.lax.top_k(gate, 1)                                # a one-expert router
+        y = jnp.take_along_axis(jnp.stack([a @ p["e0"], a @ p["e1"]], 1), top[:, :, None], 1)[:, 0]
+        return x + y
+    k = jax.random.split(jax.random.key(0), 6)
+    p = {"wte": jax.random.normal(k[0], (V, D)), "router": jax.random.normal(k[1], (D, 2)),
+         **{n: jax.random.normal(k[i + 2], (D, D)) for i, n in enumerate(("wq", "wk", "wv"))},
+         "e0": jnp.eye(D), "e1": jnp.eye(D)}
+    st = viz.structure(model, p, jnp.arange(T))
+    assert _labels(st, kind="mix") == ["scores q·k", "mix values ·v"]
+    assert _labels(st, kind="op") == ["top k"]
+    assert _edge(st, "router", "top k")
 
 
 def test_summary_and_html(tmp_path):

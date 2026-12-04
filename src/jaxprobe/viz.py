@@ -24,6 +24,7 @@ import collections
 import html
 import json
 import math
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,9 @@ _LAYOUT = {"convert_element_type", "reshape", "transpose", "broadcast_in_dim", "
 _ELEMENTWISE_PARAM = {"mul": "scale", "add": "bias", "sub": "bias", "div": "scale"}
 _LOOKUP = {"gather", "dynamic_slice", "take", "take_along_axis"}
 _MATMUL = {"dot_general", "conv_general_dilated", "ragged_dot", "ragged_dot_general"}
+# Ops with their own block even without a weight: routing, scatter/combine, control flow, fused kernels.
+_OPAQUE = {"top_k", "argsort", "sort", "scatter", "scatter-add", "scatter_add", "cumsum", "cumprod", "cummax",
+           "while", "cond", "custom_call", "pure_callback", "io_callback", "argmax", "argmin"}
 
 
 # ---------------------------------------------------------------- flattening the jaxpr
@@ -171,11 +175,16 @@ def _shape_str(a) -> str:
 
 
 # ---------------------------------------------------------------- structure
-def structure(fn: Callable, *args, params_argnum: int = 0, name: str = "model", **kwargs) -> dict:
+def structure(fn: Callable, *args, params_argnum: int = 0, name: str = "model", collapse: bool = True,
+              **kwargs) -> dict:
     """Trace fn(*args, **kwargs) and return its architecture as a JSON-ready dict: anchors ("nodes"), dataflow
     between them ("edges"), the groups that scopes and scans make ("groups"), the taps, and totals. Arguments
     may be arrays or `jax.ShapeDtypeStruct`s. `params_argnum` says which argument holds the weights; the
-    others are inputs. FLOPs count matmuls only (2 × multiply-adds), per call, all repeats included in totals."""
+    others are inputs. FLOPs count matmuls only (2 × multiply-adds), per call, all repeats included in totals.
+
+    collapse=True folds identical sibling groups whose names differ only by a number (layers written as a Python
+    loop under `jaxprobe.scope(f"layer{i}")`) into one group drawn once, as `scan` layers are. Each node lists
+    the jaxpr op behind each of its instances in "ops"."""
     def traced(*a):
         return core.run(fn, *a, capture=True, **kwargs)
 
@@ -268,7 +277,7 @@ def structure(fn: Callable, *args, params_argnum: int = 0, name: str = "model", 
         return kw["id"]
 
     for j, v in enumerate(inputs):
-        add_node(kind="input", label=f"input {j}" if len(inputs) > 1 else "input", path="", prim="",
+        add_node(kind="input", label=f"input {j}" if len(inputs) > 1 else "input", path="", prim="", ops=[],
                  out_shape=_shape_str(aval[v]), repeat=1, flops=0, taps=taps.get(v, []))
     for i, op in enumerate(ops):
         prim, ins = op["prim"], op["ins"]
@@ -289,6 +298,8 @@ def structure(fn: Callable, *args, params_argnum: int = 0, name: str = "model", 
                 and upstream.get(act[0], frozenset()).isdisjoint(upstream.get(act[1], frozenset())) \
                 and aval[act[0]].shape == aval[act[1]].shape == aval[out0].shape:   # two separate branches meet
             node = {"kind": "merge", "label": "+"}
+        elif act and (prim in _OPAQUE or "attention" in prim):
+            node = {"kind": "op", "label": prim.replace("_", " ")}
         elif out0 is not None and out0 in taps and kind.get(out0) == "A":
             node = {"kind": "tap", "label": taps[out0][0].split(".")[-1]}
         if node is not None:
@@ -298,7 +309,7 @@ def structure(fn: Callable, *args, params_argnum: int = 0, name: str = "model", 
                 per = pn[2] // op["repeat"] if pn[1] and pn[1][0] == op["repeat"] and op["repeat"] > 1 else pn[2]
                 node["weight_shape"] = list(pn[1])
                 node["weight_params"] = per
-            nid = add_node(path=op["path"], prim=prim, repeat=op["repeat"], flops=_flops(op, aval),
+            nid = add_node(path=op["path"], prim=prim, repeat=op["repeat"], flops=_flops(op, aval), ops=[i],
                            out_shape=_shape_str(aval[out0]) if out0 is not None else "",
                            taps=[t for o in op["outs"] if o is not None for t in taps.get(o, [])], **node)
             anchor_of_op[i] = nid
@@ -312,7 +323,7 @@ def structure(fn: Callable, *args, params_argnum: int = 0, name: str = "model", 
     out_ids = []
     for j, v in enumerate(model_out):
         out_ids.append(add_node(kind="output", label="output" if len(model_out) == 1 else f"output {j}", path="",
-                                prim="", out_shape=_shape_str(aval[v]), repeat=1, flops=0, taps=[]))
+                                prim="", out_shape=_shape_str(aval[v]), repeat=1, flops=0, taps=[], ops=[]))
 
     # edges: from each anchor's outputs, walk forward through non-anchor ops to the next anchors
     consumers = collections.defaultdict(list)
@@ -370,6 +381,26 @@ def structure(fn: Callable, *args, params_argnum: int = 0, name: str = "model", 
             n["label"] = "scores q·k"
         elif any(e["dst"] == n["id"] and (e["src"] in soft_in or "softmax" in e["label"]) for e in edge_list):
             n["label"] = "mix values ·v"
+    succ = collections.defaultdict(list)
+    for e in edge_list:
+        succ[e["src"]].append(e["dst"])
+    for n in nodes:      # no softmax (e.g. linear attention): a mix feeding another mix, at most through taps
+        if n["kind"] != "mix" or n["label"] != "act × act":
+            continue
+        stack, seen = list(succ[n["id"]]), set()
+        while stack:
+            m = stack.pop()
+            if m in seen:
+                continue
+            seen.add(m)
+            if nodes[m]["kind"] == "mix" and nodes[m]["label"] == "act × act":
+                n["label"], nodes[m]["label"] = "scores q·k", "mix values ·v"
+                break
+            if nodes[m]["kind"] == "tap":
+                stack += succ[m]
+    total_flops = sum(n["flops"] * n["repeat"] for n in nodes)
+    if collapse:
+        nodes, edge_list = _collapse(nodes, edge_list)
 
     # groups and totals
     groups = {}
@@ -386,12 +417,76 @@ def structure(fn: Callable, *args, params_argnum: int = 0, name: str = "model", 
         if kids and groups[g]["repeat"] == 1:
             groups[g]["repeat"] = min(kids)
     total_params = sum(p[2] for p in pnames.values())
-    total_flops = sum(n["flops"] * n["repeat"] for n in nodes)
     return {"name": name, "nodes": nodes, "edges": edge_list, "groups": sorted(groups.values(), key=lambda g: g["path"]),
             "taps": sorted({t for ts in taps.values() for t in ts}),
             "weights": {p[0]: {"shape": list(p[1]), "params": p[2]} for p in pnames.values()},
             "totals": {"params": int(total_params), "flops": int(total_flops), "anchors": len(nodes),
                        "ops": len(ops)}}
+
+
+_DIGITS = re.compile(r"\d+")
+
+
+def _canon(s: str) -> str:
+    return _DIGITS.sub("#", s or "")
+
+
+def _collapse(nodes: list[dict], edges: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Fold runs of identical sibling groups named like layer0, layer1, ... into the first of them."""
+    while True:
+        members = collections.defaultdict(dict)          # (parent, canonical segment) -> {member path: [node ids]}
+        for n in nodes:
+            parts = n["path"].split("/") if n["path"] else []
+            for d in range(len(parts)):
+                if _DIGITS.search(parts[d]):
+                    key = ("/".join(parts[:d]), _canon(parts[d]))
+                    members[key].setdefault("/".join(parts[:d + 1]), []).append(n["id"])
+                    break
+        todo = None
+        for key, mem in members.items():
+            if len(mem) < 2:
+                continue
+            sig = {m: tuple((n["kind"], n["prim"], n["out_shape"], _canon(n.get("weight")), _canon(n["label"]),
+                             _canon(n["path"][len(m):]), n["repeat"], n["flops"])
+                            for n in (nodes[i] for i in sorted(ids))) for m, ids in mem.items()}
+            if len(set(sig.values())) == 1:
+                todo = (key, mem)
+                break
+        if todo is None:
+            return nodes, edges
+        (parent, _), mem = todo
+        order = sorted(mem, key=lambda m: int(_DIGITS.findall(m.split("/")[-1])[0]))
+        lists = [sorted(mem[m]) for m in order]
+        first, last = (_DIGITS.findall(m.split("/")[-1])[0] for m in (order[0], order[-1]))
+        seg = order[0].split("/")[-1]
+        shown = (parent + "/" if parent else "") + seg.replace(first, f"{first}–{last}", 1)
+        rep, layer_of = {}, {}
+        for k, lst in enumerate(lists):
+            for j, nid in enumerate(lst):
+                rep[nid], layer_of[nid] = lists[0][j], k
+        for j, nid in enumerate(lists[0]):
+            n = nodes[nid]
+            n["ops"] = [op for lst in lists for op in nodes[lst[j]]["ops"]]
+            n["repeat"] *= len(lists)
+            n["path"] = shown + n["path"][len(order[0]):]
+            if n.get("weight"):
+                n["weight"] = _canon(n["weight"])
+            n["taps"] = sorted({_canon(t) for t in n["taps"]})
+        new_edges = {}
+        for e in edges:
+            a, b = rep.get(e["src"], e["src"]), rep.get(e["dst"], e["dst"])
+            if e["src"] in layer_of and e["dst"] in layer_of and layer_of[e["src"]] != layer_of[e["dst"]]:
+                continue                                    # one layer into the next: that's the repeat
+            if a != b:
+                new_edges.setdefault((a, b), {**e, "src": a, "dst": b})
+        gone = {nid for lst in lists[1:] for nid in lst}
+        keep = [n for n in nodes if n["id"] not in gone]
+        renum = {n["id"]: i for i, n in enumerate(keep)}
+        for n in keep:
+            n["id"] = renum[n["id"]]
+        nodes = keep
+        edges = sorted(({**e, "src": renum[e["src"]], "dst": renum[e["dst"]]} for e in new_edges.values()),
+                       key=lambda e: (e["src"], e["dst"]))
 
 
 def _dotted(kp) -> str:
@@ -435,10 +530,10 @@ _PAGE = r"""<!doctype html>
 <title>__TITLE__</title>
 <style>
 :root{--bg:#fbfaf7;--fg:#1d1d1b;--muted:#6b6a64;--line:#d9d6cc;--panel:#ffffff;
- --matmul:#3b6fb6;--lookup:#7a5aa8;--scale:#9a8c5b;--bias:#9a8c5b;--mix:#c0603a;--merge:#2e8a6e;--tap:#888;
+ --matmul:#3b6fb6;--lookup:#7a5aa8;--scale:#9a8c5b;--bias:#9a8c5b;--mix:#c0603a;--merge:#2e8a6e;--tap:#888;--op:#a8326e;
  --io:#1d1d1b;--group:#efece4}
 @media (prefers-color-scheme:dark){:root{--bg:#161614;--fg:#ecebe6;--muted:#9c9a92;--line:#3a3935;--panel:#1f1f1c;
- --matmul:#7aa4e0;--lookup:#b394dd;--scale:#cbbd8a;--bias:#cbbd8a;--mix:#e98d68;--merge:#5cc4a2;--tap:#aaa;
+ --matmul:#7aa4e0;--lookup:#b394dd;--scale:#cbbd8a;--bias:#cbbd8a;--mix:#e98d68;--merge:#5cc4a2;--tap:#aaa;--op:#e07aab;
  --io:#ecebe6;--group:#24231f}}
 *{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
 header{padding:14px 20px;border-bottom:1px solid var(--line);display:flex;gap:24px;align-items:baseline;flex-wrap:wrap}
@@ -471,7 +566,7 @@ const $=s=>document.querySelector(s),NS="http://www.w3.org/2000/svg";
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const fmt=n=>n>=1e12?(n/1e12).toFixed(2)+" T":n>=1e9?(n/1e9).toFixed(2)+" G":n>=1e6?(n/1e6).toFixed(2)+" M":n>=1e3?(n/1e3).toFixed(1)+" k":String(n);
 const KIND={input:"input",output:"output",matmul:"weight matmul",lookup:"lookup (embedding)",scale:"gain (×weight)",
- bias:"bias (+weight)",mix:"activation × activation",merge:"residual merge",tap:"tap"};
+ bias:"bias (+weight)",mix:"activation × activation",merge:"residual merge",tap:"tap",op:"other op"};
 $("#title").textContent=S.name;$("#np").textContent=fmt(S.totals.params);$("#nf").textContent=fmt(S.totals.flops);
 $("#nb").textContent=S.nodes.length;
 for(const k of ["matmul","lookup","scale","mix","merge","tap"])$("#legend").insertAdjacentHTML("beforeend",
