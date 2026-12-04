@@ -111,7 +111,10 @@ Both mistakes raise `TapError` rather than returning wrong or leaked values.
   repeng library), per layer and position.
 - **probe**: logistic-regression probes on activations (`fit_logistic`, `score`, `direction`, `auc`).
 - **io**: safetensors without extra dependencies: `save`/`load` pytrees (sharded, memory-mapped, partial loads,
-  atomic writes); `edit_checkpoint`, which edits a Hugging Face checkpoint one tensor at a time; `stream_layers`,
+  atomic writes); `edit_checkpoint`, which edits a Hugging Face checkpoint one tensor at a time; `diff`, which
+  audits an edit you didn't make (or one you did): per tensor, how many weights changed, which rows, columns and
+  stacked layers, and the effective rank of the change, streamed one tensor pair at a time (`summary` prints it
+  as a table); `stream_layers`,
   which runs a model one layer at a time from disk with prefetch, with the same tap names as `scan`; `Spill`,
   a resumable on-disk activation array.
 - **planned for sae**: export to the SAELens / Gemma Scope layout.
@@ -136,6 +139,31 @@ On SmolLM2-135M (float32, AMD RX 7600 XT, JAX 0.12.1 on ROCm), with taps added t
   - Removing a graph's 30 most influential features drops P(" Texas") after "Dallas is a city in the state of"
     from 0.94 to 0.23. Removing 30 random active features leaves it at 0.94.
   - The exported JSON opens in circuit-tracer's viewer.
+
+0.8.0, `io.diff` on a published weight-space-programming edit. Takehi et al.'s
+["Sparks of Weight-Space Programming"](https://rikiyat.github.io/blog/weight-space-programming/) say an LLM
+fixed Qwen3.5-0.8B's reasoning loops by subtracting one direction from 64 columns of `down_proj` in layers 15
+and 19 (131,072 weights). Diffing their
+[released checkpoint](https://huggingface.co/RikiyaT/Qwen3.5-0.8B-weight-space-programming) against
+[Qwen/Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B), with nothing but the two files:
+
+```
+2 tensors changed, 486 unchanged; 130,188 of 873,438,784 elements (0.0149%)
+tensor                                                 changed   rel norm    rows    cols   rank  slices
+model.language_model.layers.15.mlp.down_proj.weight     1.778%   1.06e-01    1024      64      1
+model.language_model.layers.19.mlp.down_proj.weight     1.769%   8.11e-02    1023      64      1
+```
+
+- Exactly the claimed edit: those two matrices, 64 columns (MLP neurons) each, rank 1. The second singular value
+  is 1/1,800 of the first (1.75 vs 0.00099 in layer 15), the bfloat16 rounding floor.
+- 884 of the 131,072 targeted weights are unchanged (one whole row in layer 19), most likely where the edit was
+  smaller than bfloat16's spacing at that weight and rounded away.
+- Under a second for the two 1.75 GB checkpoints (from the page cache), one tensor pair in memory at a time.
+
+The same audit applies to edits nobody announces: TrojanMaxxing (Dabholkar et al. 2026,
+[arXiv 2611.27425](https://arxiv.org/abs/2611.27425)) planted backdoors in vision-language models by changing
+0.0003–0.023% of their weights, for $9–30 per model, while the models "preserve their clean performance on
+benchmarks", so benchmarks alone won't show them. A diff against the official checkpoint will, if you have one.
 
 0.7.0, `autointerp` on module 47's TopK SAE (SmolLM2-135M, layer 15), with Qwen3.5-9B in LM Studio explaining
 and scoring 200 features (the 30 the lesson shows and 170 picked at random); mean accuracy over features:

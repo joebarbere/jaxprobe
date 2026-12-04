@@ -1,10 +1,11 @@
-"""Files bigger than memory: safetensors save/load with memory mapping, shard-by-shard checkpoint edits, running a
-model one layer at a time from disk, and activation spills that resume.
+"""Files bigger than memory: safetensors save/load with memory mapping, shard-by-shard checkpoint edits and diffs,
+running a model one layer at a time from disk, and activation spills that resume.
 
     jaxprobe.io.save("runs/tc", transcoders)                    # sharded safetensors + index, written atomically
     tc = jaxprobe.io.load("runs/tc", select="layers.12.*")      # memory-mapped; reads only what you touch
 
     jaxprobe.io.edit_checkpoint("Qwen2.5-7B-Instruct", "out", edit, match=["*o_proj.weight", "*down_proj.weight"])
+    print(jaxprobe.io.summary(jaxprobe.io.diff("Qwen2.5-7B-Instruct", "out")))   # what changed, and its rank
 
     x, caps = jaxprobe.io.stream_layers(layer_fn, load_layer, n_layers, x, capture={"resid": jaxprobe.reduce.last})
 
@@ -280,6 +281,135 @@ def edit_checkpoint(src, dst, edit: Callable[[str, np.ndarray], np.ndarray], mat
     report = {"src": str(src), "match": pats, "edited": edited, "copied": copied, **(note or {})}
     (dst if dst.is_dir() else dst.parent).joinpath("jaxprobe_edit.json").write_text(json.dumps(report, indent=1))
     return report
+
+
+# ---------------------------------------------------------------- auditing an edit
+def _as_flat(x) -> dict[str, Any]:
+    """A checkpoint path, a flat {dotted name: array} dict (e.g. Hugging Face names), or a nested pytree."""
+    if isinstance(x, (str, os.PathLike)):
+        return load(x, flat=True)
+    if isinstance(x, Mapping) and all(not isinstance(v, (Mapping, list, tuple)) for v in x.values()):
+        return dict(x)
+    return _flatten(x)
+
+
+def _same(a, b) -> bool:
+    a, b = np.ascontiguousarray(np.asarray(a)), np.ascontiguousarray(np.asarray(b))
+    return a.dtype == b.dtype and a.shape == b.shape and np.array_equal(a.view(np.uint8), b.view(np.uint8))
+
+
+def _spectrum(d: np.ndarray, max_svd: int | None) -> np.ndarray | None:
+    """Singular values (descending) of a 2-D delta, restricted to its changed rows and columns (the rank can't
+    exceed either count, so a sparse edit stays cheap). None when the smaller side exceeds max_svd."""
+    sub = d[np.flatnonzero(np.any(d != 0, axis=1))][:, np.flatnonzero(np.any(d != 0, axis=0))]
+    if sub.size == 0:
+        return np.zeros(0)
+    if max_svd is not None and min(sub.shape) > max_svd:
+        return None
+    sub = sub.astype(np.float64)
+    g = sub @ sub.T if sub.shape[0] <= sub.shape[1] else sub.T @ sub     # eigenvalues of the Gram = σ²
+    return np.sqrt(np.clip(np.linalg.eigvalsh(g)[::-1], 0, None))
+
+
+def _indices(mask: np.ndarray, limit: int = 64) -> list[int]:
+    return np.flatnonzero(mask)[:limit].tolist()
+
+
+def diff(a, b, match: str | Iterable[str] = "*", energy: float = 0.99, max_svd: int | None = 4096) -> dict:
+    """What changed between two checkpoints (paths, as for `load`) or pytrees, tensor by tensor: an audit of a
+    weight edit you didn't make yourself, or a check that one you did make is as small as you meant.
+
+    For each tensor that differs: the fraction of elements changed, the norm of the change relative to the
+    original, the largest change and, for matrices, which rows and columns changed and the **effective rank** of
+    the change: the fewest singular directions holding `energy` of its squared norm. A direction ablated with
+    `steer.orthogonalize` is rank 1; a fine-tune is high-rank; rounding a low-rank edit back to bfloat16 adds a
+    noise floor that the energy criterion looks past. Tensors with more than two axes (stacked layers) are
+    treated as a batch of matrices over the last two axes: `slices` lists the leading indices that changed and
+    `rank` is the largest per-slice rank. `max_svd` caps the matrix size for the spectrum (None: no cap);
+    above it rank is None. One tensor pair is in memory at a time.
+
+    Returns {"changed": {name: stats}, "unchanged": int, "only_a": [...], "only_b": [...], "mismatched": {...},
+    "params": int, "changed_elements": int}. `summary(report)` formats it as a table."""
+    fa, fb = _as_flat(a), _as_flat(b)
+    pats = [match] if isinstance(match, str) else list(match)
+    keep = lambda k: any(fnmatch.fnmatchcase(k, p) for p in pats)
+    names = [k for k in fa if keep(k)]
+    report: dict[str, Any] = {"changed": {}, "unchanged": 0, "mismatched": {},
+                              "only_a": sorted(k for k in names if k not in fb),
+                              "only_b": sorted(k for k in fb if keep(k) and k not in fa),
+                              "params": 0, "changed_elements": 0}
+    for k in names:
+        if k not in fb:
+            continue
+        x, y = np.asarray(fa[k]), np.asarray(fb[k])
+        if x.shape != y.shape or x.dtype != y.dtype:
+            report["mismatched"][k] = {"a": [list(x.shape), str(x.dtype)], "b": [list(y.shape), str(y.dtype)]}
+            continue
+        report["params"] += x.size
+        if _same(x, y):
+            report["unchanged"] += 1
+            continue
+        if np.issubdtype(x.dtype, np.integer) or x.dtype == np.bool_:
+            n = int(np.count_nonzero(x != y))
+            report["changed"][k] = {"shape": list(x.shape), "dtype": str(x.dtype), "changed": n,
+                                    "fraction": n / x.size}
+            report["changed_elements"] += n
+            continue
+        wide = np.float64 if x.dtype == np.float64 else np.float32
+        x32, d = x.astype(wide), y.astype(wide) - x.astype(wide)
+        nz = d != 0
+        n = int(np.count_nonzero(nz))
+        st = {"shape": list(x.shape), "dtype": str(x.dtype), "changed": n, "fraction": n / x.size,
+              "rel_norm": float(np.linalg.norm(d) / max(np.linalg.norm(x32), 1e-30)),
+              "max_abs": float(np.abs(d).max())}
+        if d.ndim >= 2:
+            d3, nz3 = d.reshape(-1, *d.shape[-2:]), nz.reshape(-1, *d.shape[-2:])
+            hit = np.flatnonzero(nz3.any(axis=(1, 2)))
+            rows, cols = nz3[hit].any(axis=(0, 2)), nz3[hit].any(axis=(0, 1))
+            st |= {"rows": int(rows.sum()), "cols": int(cols.sum()),
+                   "row_idx": _indices(rows), "col_idx": _indices(cols)}
+            ranks, top = [], []
+            for i in hit:
+                s = _spectrum(d3[i], max_svd)
+                if s is None:
+                    ranks = None
+                    break
+                e = np.cumsum(s ** 2)
+                ranks.append(int(np.searchsorted(e, energy * e[-1]) + 1) if e[-1] > 0 else 0)
+                top.append(s[:4].tolist())
+            st["rank"] = None if ranks is None else max(ranks)
+            if d.ndim > 2:
+                st["slices"] = np.unravel_index(hit, d.shape[:-2])[0].tolist() if d.ndim == 3 else \
+                    [list(t) for t in zip(*np.unravel_index(hit, d.shape[:-2]))]
+                st["rank_per_slice"] = ranks
+            else:
+                st["sv"] = top[0] if top else []
+        report["changed"][k] = st
+        report["changed_elements"] += n
+    return report
+
+
+def summary(report: Mapping, top: int = 20) -> str:
+    """A plain-text table of `diff`'s report, the biggest changes (by relative norm) first."""
+    ch = report["changed"]
+    lines = [(f"{len(ch)} tensors changed, {report['unchanged']} unchanged; "
+              f"{report['changed_elements']:,} of {report['params']:,} elements "
+              f"({report['changed_elements'] / max(report['params'], 1):.4%})")]
+    for key, label in (("only_a", "only in a"), ("only_b", "only in b"), ("mismatched", "shape/dtype differs")):
+        if report[key]:
+            lines.append(f"{label}: {', '.join(list(report[key])[:top])}")
+    order = sorted(ch, key=lambda k: -ch[k].get("rel_norm", ch[k]["fraction"]))
+    w = max([len(k) for k in order[:top]] + [6])
+    lines.append(f"{'tensor':<{w}}  {'changed':>9}  {'rel norm':>9}  {'rows':>6}  {'cols':>6}  {'rank':>5}  slices")
+    for k in order[:top]:
+        s = ch[k]
+        sl = s.get("slices")
+        lines.append(f"{k:<{w}}  {s['fraction']:>9.3%}  {s.get('rel_norm', float('nan')):>9.2e}  "
+                     f"{s.get('rows', ''):>6}  {s.get('cols', ''):>6}  {s.get('rank', '')!s:>5}  "
+                     f"{'' if sl is None else (sl if len(sl) <= 8 else f'{len(sl)} of them')}")
+    if len(order) > top:
+        lines.append(f"... and {len(order) - top} more")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- one layer at a time
