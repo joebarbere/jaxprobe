@@ -236,3 +236,23 @@ def test_recorded_page_has_the_player(tmp_path):
     st = viz.record(_model(), _params(), jnp.arange(T))
     page = viz.to_html(tmp_path / "r.html", st).read_text()
     assert '"activity":' in page and 'id="play"' in page
+
+
+def test_generate_matches_greedy_decoding_and_the_lens():
+    m, p = _model(), _params()
+    U = lambda h: _rms(h, p["ln_f"]) @ p["wte"].T
+    prompt = jnp.arange(3)
+    st = viz.generate(lambda p, t: m(p, jnp.pad(t, (0, T - t.shape[0])))[: t.shape[0]], p, prompt, T - 3,
+                      decode=str, unembed=U)
+    a = st["activity"]
+    seq = [int(x) for x in a["tokens"]]
+    for i in range(3, T):                                               # each token is the argmax at i - 1
+        lg = m(p, jnp.pad(jnp.asarray(seq[:i]), (0, T - i)))
+        assert seq[i] == int(jnp.argmax(lg[i - 1]))
+    assert a["kind"] == "generate" and a["prompt_len"] == 3
+    assert a["lens"]["layers"] == ["embed"] + [f"layer {i + 1}" for i in range(L)]
+    _, caps = jp.run(m, p, jnp.asarray(seq), capture=["layers.resid"])
+    want = int(jnp.argmax(U(caps["layers.resid"][1, 4])))                # layer 2's guess after position 4
+    assert a["lens"]["top"][4][2][0][0] == str(want)
+    final = int(jnp.argmax(m(p, jnp.asarray(seq))[4]))
+    assert a["lens"]["top"][4][-1][0][0] == str(final)                   # the last layer's lens is the model

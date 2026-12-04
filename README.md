@@ -134,7 +134,10 @@ Both mistakes raise `TapError` rather than returning wrong or leaked values.
   to the stream, and (with `decode`) the model's top predictions. The page then plays the pass: blocks glow
   with their activity and pulses run along the edges, layer by layer, at one token position or all of them,
   with a layer × position heatmap and per-head attention patterns for the selected block. A log scale (the
-  default) keeps rare huge values from hiding the rest.
+  default) keeps rare huge values from hiding the rest. With `unembed` it adds the logit lens (each layer's guess at the next token,
+  via `lens.stats`). `generate` writes tokens with a jitted loop, then records the whole sequence once (a causal
+  model's position p is exactly what it computed when it chose token p + 1), and the page plays the generation
+  token by token: the layers sweep at each new position while the lens column shows the guess forming.
 - **planned for sae**: export to the SAELens / Gemma Scope layout.
 
 ## Checked on a real model
@@ -172,7 +175,9 @@ On SmolLM2-135M (float32, AMD RX 7600 XT, JAX 0.12.1 on ROCm), with taps added t
 `viz.record` on SmolLM2-135M (float32, CPU), "The capital of France is Paris. The capital of Germany is": 12
 tokens through 30 layers in 1.6 s, a 75 kB page; it predicts " Berlin" (85%). The MLP output heatmap shows
 two massive activations at the first token (RMS 805 against single digits elsewhere), the outliers the log
-scale is for. In the tests, every recorded value matches jaxprobe's own captures to one quantisation step, and
+scale is for. `viz.generate` with the logit lens continues it as " Berlin. The capital of Italy is Rome. The"
+(10 tokens, 3.2 s, a 242 kB page). The lens at "is" stays on punctuation through the middle layers, says
+" city" at layers 28–29 and " Berlin" only at the last. In the tests, every recorded value matches jaxprobe's own captures to one quantisation step, and
 the op-by-op interpreter reproduces the model's output.
 
 0.8.0, `io.diff` on a published weight-space-programming edit. Takehi et al.'s

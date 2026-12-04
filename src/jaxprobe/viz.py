@@ -34,8 +34,9 @@ import jax
 import numpy as np
 
 from . import core
+from . import lens as _lens
 
-__all__ = ["record", "structure", "summary", "to_html"]
+__all__ = ["generate", "record", "structure", "summary", "to_html"]
 
 # Ops that only move or retype data: a weight passed through them is still that weight.
 _LAYOUT = {"convert_element_type", "reshape", "transpose", "broadcast_in_dim", "squeeze", "expand_dims", "copy",
@@ -507,6 +508,7 @@ def _rms_pos(x, tok_shape) -> np.ndarray:
 
 def record(fn: Callable, *args, params_argnum: int = 0, name: str = "model", collapse: bool = True,
            decode: Callable[[int], str] | None = None, max_heads: int = 16, max_len: int = 128, top: int = 5,
+           unembed: Callable | None = None, stream: str | Sequence[str] | None = None, lens_top: int = 3,
            **kwargs) -> dict:
     """`structure`, plus a recording of one forward pass on real inputs, for `to_html` to animate.
 
@@ -521,7 +523,11 @@ def record(fn: Callable, *args, params_argnum: int = 0, name: str = "model", col
       the stream it joins.
 
     With `decode`, it also keeps the input tokens and the model's `top` predictions at each position (if the
-    output's last axis looks like a vocabulary). Values are stored as bytes of each block's maximum."""
+    output's last axis looks like a vocabulary). Values are stored as bytes of each block's maximum.
+
+    With `unembed` (h -> logits, e.g. `jaxprobe.lens.rms_unembed(...)`) and `decode`, it adds the **logit lens**:
+    the `lens_top` tokens each layer would predict at each position. `stream` names the residual-stream taps to
+    read (default: an "embed" tap if there is one, then the first tap ending in "resid")."""
     st, closed, flat, _ = _analyse(fn, args, params_argnum, name, collapse, kwargs)
     tok = next(a for i, a in enumerate(args) if i != params_argnum)
     tok_shape = tuple(np.shape(tok))
@@ -583,6 +589,66 @@ def record(fn: Callable, *args, params_argnum: int = 0, name: str = "model", col
             idx = np.argsort(-pr, -1)[:, :top]
             st["activity"]["predictions"] = [[[decode(int(j)), round(float(pr[p, j]), 4)] for j in idx[p]]
                                              for p in range(P)]
+        if unembed is not None:
+            st["activity"]["lens"] = _logit_lens(fn, args, kwargs, st["taps"], unembed, stream, decode, P, lens_top,
+                                                 len(tok_shape))
+    return st
+
+
+def _logit_lens(fn, args, kwargs, taps, unembed, stream, decode, P, k, tok_ndim) -> dict:
+    if stream is None:
+        stream = [t for t in taps if t == "embed"][:1] + [t for t in taps if t.endswith("resid")][:1]
+    names = [stream] if isinstance(stream, str) else list(stream)
+    if not names:
+        raise ValueError("no residual-stream tap found for the logit lens: pass stream=")
+    _, caps = core.run(fn, *args, capture=names, **kwargs)
+    rows, labels = [], []
+    for nm in names:
+        c = jax.numpy.asarray(caps[nm])
+        if c.ndim == tok_ndim + 2:                                   # stacked over layers by a scan
+            rows += list(c)
+            short = "layer" if sum(n.endswith("resid") for n in names) <= 1 and nm.endswith("resid") else nm
+            labels += [f"{short} {i + 1}" for i in range(c.shape[0])]
+        else:
+            rows.append(c)
+            labels.append(nm)
+    R = jax.numpy.stack(rows)
+    if tok_ndim == 1:
+        R = R[:, None]
+    ls = _lens.stats(unembed, R, top=k)
+    ids, lp = np.asarray(ls["top_ids"])[:, 0], np.exp(np.asarray(ls["top_logprobs"], np.float64))[:, 0]   # (n, T, k)
+    return {"layers": labels,
+            "top": [[[[decode(int(ids[n, p, j])), round(float(lp[n, p, j]), 4)] for j in range(k)]
+                     for n in range(len(labels))] for p in range(P)]}
+
+
+def generate(fn: Callable, params, prompt, n_new: int, *, decode: Callable[[int], str], unembed: Callable | None = None,
+             stream: str | Sequence[str] | None = None, temperature: float = 0.0, seed: int = 0, name: str = "model",
+             **record_kwargs) -> dict:
+    """Generate `n_new` tokens after `prompt` with fn(params, tokens) -> logits (greedy, or sampled at
+    `temperature`), then `record` the whole sequence, for a page that plays the generation token by token.
+
+    A causal model computes position p from positions <= p only, so one recorded pass over the final sequence
+    holds exactly what the model computed when it chose each token. Generation uses one fixed-length buffer, so
+    fn compiles once. With `unembed`, the page shows the logit lens: each layer's guess at the next token."""
+    prompt = np.asarray(prompt)
+    p0 = prompt.shape[-1]
+    buf = np.zeros((*prompt.shape[:-1], p0 + n_new), prompt.dtype)
+    buf[..., :p0] = prompt
+    f = jax.jit(lambda p, t: jax.tree.leaves(fn(p, t))[0])
+    key = jax.random.key(seed)
+    for i in range(n_new):
+        last = jax.numpy.asarray(f(params, jax.numpy.asarray(buf)), jax.numpy.float32)[..., p0 + i - 1, :]
+        if temperature > 0:
+            key, sub = jax.random.split(key)
+            nxt = jax.random.categorical(sub, last / temperature)
+        else:
+            nxt = last.argmax(-1)
+        buf[..., p0 + i] = np.asarray(nxt)
+    st = record(fn, params, jax.numpy.asarray(buf), name=name, decode=decode, unembed=unembed, stream=stream,
+                **record_kwargs)
+    st["activity"]["kind"] = "generate"
+    st["activity"]["prompt_len"] = p0
     return st
 
 
@@ -729,6 +795,9 @@ code{font:12px ui-monospace,monospace}
  border-radius:4px;background:var(--panel);color:var(--fg);cursor:pointer}.hb.on{background:var(--fg);color:var(--bg)}
 .bars{display:flex;align-items:flex-end;gap:1px;height:46px;margin:6px 0}.bars div{flex:1;background:var(--fg);opacity:.6}
 .bars div.cur{opacity:1;background:var(--mix)}
+.tk.fut{opacity:.15}.tk.gen{text-decoration:underline;text-decoration-color:var(--mix);text-underline-offset:3px}
+#lensbox table{border-collapse:collapse;width:100%;font-size:12px;margin:4px 0 14px}#lensbox td{padding:0 4px;white-space:pre}
+#lensbox tr.cur{background:var(--group);font-weight:600}#lensbox .pb{height:6px;background:var(--mix);border-radius:2px}
 </style></head><body>
 <header><h1 id="title"></h1><span class="stat">parameters <b id="np"></b></span>
 <span class="stat">FLOPs per call <b id="nf"></b></span><span class="stat">blocks <b id="nb"></b></span></header>
@@ -739,8 +808,9 @@ code{font:12px ui-monospace,monospace}
 <input type="checkbox" id="logs" checked> log scale</label>
 <span class="tk on" id="allp">all positions</span><div id="toks"></div><div id="pred"></div></div>
 <main><div id="wrap"><svg id="svg"></svg></div>
-<aside id="side"><h2>Select a block</h2><p class="stat">Click any block for its weight, shapes, FLOPs and taps.
-Hover an edge for the operations along it.</p><div class="legend" id="legend"></div></aside></main>
+<aside><div id="lensbox"></div><div id="side"><h2>Select a block</h2><p class="stat">Click any block for its weight,
+shapes, FLOPs and taps. Hover an edge for the operations along it.</p><div class="legend" id="legend"></div></div>
+</aside></main>
 <div id="tip"></div>
 <script>
 const S=__DATA__;
@@ -845,9 +915,13 @@ const val=(id,i)=>disp(AN[id],raw(id,i));
 const isLoop=n=>has(n)&&AN[n.id].layers>1,loopN=N.filter(isLoop);
 const loopL=loopN.length?Math.max(...loopN.map(n=>AN[n.id].layers)):1;
 const rmin=loopN.length?Math.min(...loopN.map(n=>layer[n.id])):nL,rmax=loopN.length?Math.max(...loopN.map(n=>layer[n.id])):nL-1;
-const steps=[];for(let r=0;r<rmin&&r<nL;r++)steps.push({r,i:0,ph:0});
-if(loopN.length)for(let i=0;i<loopL;i++)for(let r=rmin;r<=rmax;r++)steps.push({r,i,ph:1});
-for(let r=rmax+1;r<nL;r++)steps.push({r,i:0,ph:2});
+const GEN=A.kind==="generate",steps=[];
+if(GEN){for(let p=A.prompt_len-1;p<P-1;p++){       // one frame per generated token: whole layers at a time
+  steps.push({r:rmin-1,i:0,ph:0,p});if(loopN.length)for(let i=0;i<loopL;i++)steps.push({r:rmax,i,ph:1,p});
+  steps.push({r:nL-1,i:0,ph:2,p})}}
+else{for(let r=0;r<rmin&&r<nL;r++)steps.push({r,i:0,ph:0});
+ if(loopN.length)for(let i=0;i<loopL;i++)for(let r=rmin;r<=rmax;r++)steps.push({r,i,ph:1});
+ for(let r=rmax+1;r<nL;r++)steps.push({r,i:0,ph:2})}
 const phase=n=>isLoop(n)?1:(layer[n.id]<rmin?0:2);
 let k=steps.length-1,timer=null;
 // which instance of n has fired by step k (-1: not yet)
@@ -856,7 +930,11 @@ function fired(n){const s=steps[k],r=layer[n.id];
   return r<=s.r?sc(s.i):(s.i?sc(s.i-1):-1)}
  const ph=phase(n);return (s.ph>ph||(s.ph===ph&&r<=s.r))?0:-1}
 const curLayer=()=>{const s=steps[k];return s.ph===0?0:s.ph===2?loopL-1:s.i};
-function render(){for(const n of N){const f=fired(n);n.el.classList.toggle("dim",f<0);
+function render(){if(GEN){posSel=steps[k].p;const shown=steps[k].ph===2?posSel+1:posSel;
+  document.querySelectorAll("#toks .tk").forEach(t=>{const i=+t.dataset.p;t.classList.toggle("fut",i>shown);
+   t.classList.toggle("on",i===posSel)})}
+ showLens();
+ for(const n of N){const f=fired(n);n.el.classList.toggle("dim",f<0);
   n.glow.setAttribute("fill-opacity",f<0||!has(n)?0:(0.08+0.7*val(n.id,f)).toFixed(3))}
  $("#lyr").textContent=`${curLayer()+1} / ${loopL}`;$("#slide").value=curLayer();
  if(sel)actPanel(sel);showPred()}
@@ -865,21 +943,31 @@ function pulse(e,v,dur){const path=e.el,len=path.getTotalLength(),n=N[e.src];
  const c=mk("circle",{class:"pulse",r:(2+5*v).toFixed(1),fill:col,"fill-opacity":.85}),t0=performance.now();
  const f=t=>{const u=Math.min(1,(t-t0)/dur),p=path.getPointAtLength(u*len);c.setAttribute("cx",p.x);c.setAttribute("cy",p.y);
   u<1?requestAnimationFrame(f):c.remove()};requestAnimationFrame(f)}
-function step(){k=(k+1)%steps.length;const s=steps[k],dur=+$("#speed").value;
- for(const n of N)if(layer[n.id]===s.r&&phase(n)===s.ph&&(!has(n)||isLoop(n)===(s.ph===1))){
-  const v=has(n)?val(n.id,fired(n)):0.4;for(const e of outs[n.id])pulse(e,v,dur*0.95)}
- render();timer=setTimeout(step,k===steps.length-1?dur*5:dur)}
+function step(){const before=N.map(fired);k=(k+1)%steps.length;const dur=+$("#speed").value*(GEN?1.6:1);
+ if(k>0)for(const n of N){const f=fired(n);if(f>=0&&f!==before[n.id]){const v=has(n)?val(n.id,f):0.4;
+  for(const e of outs[n.id])pulse(e,v,dur*0.95)}}
+ render();timer=setTimeout(step,k===steps.length-1?dur*5:GEN&&steps[k].ph===2?dur*3:dur)}
 function stop(){clearTimeout(timer);timer=null;$("#play").textContent="▶ play"}
 $("#play").onclick=()=>{if(timer)stop();else{$("#play").textContent="⏸ pause";if(k===steps.length-1)k=-1;step()}};
-const sl=$("#slide");sl.max=loopL-1;sl.oninput=()=>{stop();const i=+sl.value;
- const j=steps.findIndex(s=>s.ph===1&&s.i===i&&s.r===rmax);k=j<0?steps.length-1:j;render()};
+const sl=$("#slide");sl.max=loopL-1;sl.oninput=()=>{stop();const i=+sl.value,cp=steps[k].p;
+ const j=steps.findIndex(s=>s.ph===1&&s.i===i&&s.r===rmax&&s.p===cp);k=j<0?steps.length-1:j;render()};
 // token positions
-const setPos=p=>{posSel=p;document.querySelectorAll(".tk").forEach(t=>t.classList.toggle("on",+t.dataset.p===p));
+const setPos=p=>{if(GEN){stop();const q=Math.max(A.prompt_len-1,Math.min(P-2,p));    // jump to that token's frame
+  k=steps.findIndex(s=>s.p===q&&s.ph===2);render();return}
+ posSel=p;document.querySelectorAll(".tk").forEach(t=>t.classList.toggle("on",+t.dataset.p===p));
  $("#allp").classList.toggle("on",p<0);render()};
+if(GEN)$("#allp").style.display="none";
 $("#allp").dataset.p=-1;$("#allp").onclick=()=>setPos(-1);
 const toks=A.tokens||[...Array(P)].map((_,i)=>String(i));
-toks.forEach((t,i)=>{const sp=document.createElement("span");sp.className="tk";sp.dataset.p=i;
+toks.forEach((t,i)=>{const sp=document.createElement("span");sp.className="tk"+(GEN&&i>=A.prompt_len?" gen":"");sp.dataset.p=i;
  sp.textContent=t.replace(/\n/g,"⏎")||"·";sp.title="position "+i;sp.onclick=()=>setPos(i);$("#toks").appendChild(sp)});
+function showLens(){const L=A.lens,box=$("#lensbox");if(!L){box.innerHTML="";return}
+ const p=posSel<0?P-1:posSel,s=steps[k],row=s.ph===0?0:s.ph===2?L.layers.length-1:Math.min(L.layers.length-1,s.i+1);
+ box.innerHTML=`<h2>logit lens</h2><p class="stat" style="margin:0">each layer's guess at the token after
+  <b>${esc(toks[p])}</b>${GEN&&p+1<P?` (the model chose <b>${esc(toks[p+1])}</b>)`:""}</p><table>`+L.top[p].map((c,i)=>
+  `<tr class="${i===row?"cur":""}" title="${esc(c.map(([t,q])=>t+" "+(100*q).toFixed(1)+"%").join(" · "))}">
+  <td class="stat">${esc(L.layers[i])}</td><td>${esc(c[0][0].replace(/\n/g,"⏎"))}</td>
+  <td style="width:40%"><div class="pb" style="width:${(100*c[0][1]).toFixed(0)}%"></div></td></tr>`).join("")+"</table>"}
 function showPred(){const pr=A.predictions;if(!pr){$("#pred").textContent="";return}
  const p=posSel<0?P-1:posSel;$("#pred").innerHTML=`after <b>${esc(toks[p])}</b> (position ${p}) the model predicts: `+
   pr[p].map(([t,q])=>`<b>${esc(t.replace(/\n/g,"⏎"))}</b> ${(100*q).toFixed(1)}%`).join(" · ")}
@@ -917,6 +1005,7 @@ window.actPanel=n=>{const box=$("#actp");if(!box)return;const a=AN[n.id];
  const am=$("#am");if(am){const [Lx,Hh,T,Sx]=a.attn_shape,cell=Math.max(2,Math.min(10,Math.floor(320/Sx)));
   const off=(Math.min(li,Lx-1)*Hh+head)*T*Sx;heat(am,T,Sx,(r,c)=>a.attnU[off+r*Sx+c]/255,posSel<T?posSel:-1,-1,cell);
   document.querySelectorAll(".hb").forEach(b=>b.onclick=()=>{head=+b.dataset.h;actPanel(n)})}};
+if(GEN)k=0;
 render();
 }
 </script></body></html>
