@@ -5,7 +5,8 @@ browse features, and trace circuits. PyTorch has TransformerLens, nnsight, SAELe
 JAX has had no maintained equivalent since Penzai was archived. jaxprobe aims to fill that gap.
 
 **Status: pre-alpha.** `core`, `sae`, `steer`, `dash`, `autointerp`, `lens`, `monitor`, `trace`, `directions`, `io`, `probe`,
-`reduce` and `batch` work and are tested. The API may still change.
+`reduce`, `batch` and `viz` (architecture diagrams; activity animation is in progress) work and are tested. The
+API may still change.
 
 ## Quick start
 
@@ -117,6 +118,15 @@ Both mistakes raise `TapError` rather than returning wrong or leaked values.
   as a table); `stream_layers`,
   which runs a model one layer at a time from disk with prefetch, with the same tap names as `scan`; `Spill`,
   a resumable on-disk activation array.
+- **viz**: the architecture, read from the code. `structure` traces the function (under `run`, so it sees every
+  tap) and keeps the operations that matter for reading it: weight matmuls and lookups (named after the weight in
+  the params pytree), the gains and biases of norms, activation × activation matmuls (attention scores and the
+  value mix), residual merges, and taps. What happens between two of them is summarised on the edge, with a
+  guess at what it is: norm, softmax, gelu, SiLU, relu², rotary, log-sum-exp. A `scan` body appears once, marked
+  with how many times it repeats; `scope` and `scan` names group the blocks. It counts each weight's parameters
+  and each matmul's FLOPs, and takes `jax.ShapeDtypeStruct`s, so a model's structure needs no weights.
+  `to_html` draws it as one self-contained page: a layered diagram, residual and skip connections in their own
+  lanes, and a panel with each block's weight, shapes, FLOPs and taps. `summary` prints it as text.
 - **planned for sae**: export to the SAELens / Gemma Scope layout.
 
 ## Checked on a real model
@@ -139,6 +149,17 @@ On SmolLM2-135M (float32, AMD RX 7600 XT, JAX 0.12.1 on ROCm), with taps added t
   - Removing a graph's 30 most influential features drops P(" Texas") after "Dallas is a city in the state of"
     from 0.94 to 0.23. Removing 30 random active features leaves it at 0.94.
   - The exported JSON opens in circuit-tracer's viewer.
+
+`viz.structure` on three real model codes, from abstract shapes (no weights loaded):
+
+- learn-jax's Llama code with SmolLM2-135M's config: 134,515,008 parameters, the published count. It shows
+  grouped-query attention (`wk` and `wv` 576 → 192 against `wq` 576 → 576), rotary on q and k, softmax into the
+  `pattern` tap, SiLU gating in the MLP, RMS norm before each block, and every one of the code's taps on the
+  block it marks. 23 blocks from 135 operations, the 30 layers drawn once.
+- [smallrun](https://github.com/joebarbere/smallrun)'s GPT-2 (124M, `jax.checkpoint` inside the scan):
+  124,373,760 parameters and 284,884,992 forward FLOPs per token, exactly smallrun's own counts (its 854,654,976
+  is training: 3× forward). With `--pos rope --mlp relu2` the learned position table disappears and the edges
+  read rotary and relu²; the loss's log-sum-exp isn't mistaken for a residual merge.
 
 0.8.0, `io.diff` on a published weight-space-programming edit. Takehi et al.'s
 ["Sparks of Weight-Space Programming"](https://rikiyat.github.io/blog/weight-space-programming/) say an LLM

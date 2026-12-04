@@ -297,7 +297,7 @@ def scope(name: str):
         yield
         return
     c = _child(f, name, f.idx)
-    with _push(c):
+    with _push(c), jax.named_scope(name):     # the name also labels the ops in the jaxpr (for jaxprobe.viz)
         yield
     _merge(f, c, c.captures)
 
@@ -313,7 +313,7 @@ def scan(f: Callable, init, xs=None, length: int | None = None, *, name: str = "
     def body(carry, x):
         c, i = carry
         child = _child(parent, name, parent.idx + (i,))
-        with _push(child):
+        with _push(child), jax.named_scope(name):
             c, y = f(c, x)
         box["child"] = child
         return (c, i + 1), (y, child.captures)
