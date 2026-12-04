@@ -523,7 +523,7 @@ def record(fn: Callable, *args, params_argnum: int = 0, name: str = "model", col
     With `decode`, it also keeps the input tokens and the model's `top` predictions at each position (if the
     output's last axis looks like a vocabulary). Values are stored as bytes of each block's maximum."""
     st, closed, flat, _ = _analyse(fn, args, params_argnum, name, collapse, kwargs)
-    tok = [a for i, a in enumerate(args) if i != params_argnum][0]
+    tok = next(a for i, a in enumerate(args) if i != params_argnum)
     tok_shape = tuple(np.shape(tok))
     P = tok_shape[-1] if tok_shape else 1
     want = {op: n for n in st["nodes"] for op in n["ops"]}
