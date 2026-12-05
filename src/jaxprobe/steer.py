@@ -85,14 +85,53 @@ def random_like(v, key, orthogonal: bool = False):
     return r * (jnp.linalg.norm(v, axis=-1, keepdims=True) / jnp.linalg.norm(r, axis=-1, keepdims=True))
 
 
-def orthogonalize(W, u, alpha: float = 1.0, axis: int = -1):
+def _per_layer(a, ndim):
+    """A per-layer value (L, …) shaped to broadcast against a stacked (L, …, d) weight with `ndim` dims."""
+    a = jnp.asarray(a, jnp.float32)
+    return a if a.ndim == 0 else a.reshape(a.shape[:1] + (1,) * (ndim - 1))
+
+
+def orthogonalize(W, u, alpha=1.0, axis: int = -1, preserve_norm: bool = False):
     """W − α (W û) ûᵀ along `axis`, the axis of W that lands in the residual stream (the last one for JAX-style
     (in, d) matrices, embeddings and biases; 0 for PyTorch-style (d, in) weights). Afterwards nothing W writes has
-    a component along u (α = 1). Batched over the other axes (e.g. stacked layers)."""
-    u = unit(u)
+    a component along u (α = 1). Batched over the other axes (e.g. stacked layers).
+
+    u may be one direction (d,) or one per layer (L, d) for a stacked (L, …, d) weight, and alpha a scalar or one
+    per layer (L,): with `layer_kernel`, a strength profile over depth (Heretic's "ablation weight kernel").
+
+    preserve_norm: after projecting, rescale the weights feeding each residual coordinate back to their original
+    norm ("magnitude-preserving orthogonal ablation", MPOA: J. Lai 2025, "Norm-preserving biprojected
+    abliteration"; Heretic's default). It is reported to damage capabilities less. The rescaling puts a little of u
+    back, so the edit no longer equals runtime ablation exactly. Rows are normalized first, as in Heretic, so the
+    projection treats every coordinate's weights at the same scale. The norm is over the axis before the stream
+    axis, per index of any axes before that (layers, experts); 1-D weights (biases) are projected as usual."""
     Wf = jnp.moveaxis(jnp.asarray(W).astype(jnp.float32), axis, -1)
-    out = Wf - alpha * (Wf @ u)[..., None] * u
+    uf = jnp.asarray(u, jnp.float32)
+    uf = uf / jnp.linalg.norm(uf, axis=-1, keepdims=True)
+    if uf.ndim > 1:                                       # one direction per layer: (L, d) -> (L, 1, …, d)
+        uf = uf.reshape(uf.shape[:1] + (1,) * (Wf.ndim - 2) + uf.shape[-1:])
+    a = _per_layer(alpha, Wf.ndim)
+    if preserve_norm and Wf.ndim >= 2:
+        # one norm per residual coordinate, over the input axis (the one before the stream axis), separately for
+        # every leading index (layer, expert): PyTorch's row norms of an (out, in) weight
+        red = (-2,)
+        norms = jnp.sqrt(jnp.sum(Wf * Wf, axis=red, keepdims=True))
+        Wn = Wf / jnp.maximum(norms, 1e-12)
+        out = Wn - a * jnp.sum(Wn * uf, -1, keepdims=True) * uf
+        out = out / jnp.maximum(jnp.sqrt(jnp.sum(out * out, axis=red, keepdims=True)), 1e-12) * norms
+    else:
+        out = Wf - a * jnp.sum(Wf * uf, -1, keepdims=True) * uf
     return jnp.moveaxis(out, -1, axis).astype(W.dtype)
+
+
+def layer_kernel(n_layers: int, peak: float, width: float, max_weight: float = 1.0, min_weight: float = 0.0):
+    """A per-layer strength profile (n_layers,) for `orthogonalize` / `directions.abliterate`: max_weight at layer
+    `peak`, falling linearly to min_weight at distance `width`, and 0 beyond it. Heretic searches these four
+    numbers per component (attention output, MLP down-projection) instead of editing every layer equally; peak
+    and width may be fractional."""
+    d = jnp.abs(jnp.arange(n_layers, dtype=jnp.float32) - peak)
+    w = max_weight + (d / jnp.maximum(width, 1e-6)) * (min_weight - max_weight)
+    return jnp.where(d <= width, w, 0.0)
 
 
 def sweep(score, layers, coeffs):

@@ -1,6 +1,6 @@
 [project]
 name = "jaxprobe"
-version = "0.9.2"
+version = "0.10.0"
 description = "Interpretability tools for JAX models: capture, patch, sparse autoencoders, steering, circuits"
 readme = "README.md"
 license = "MIT"
@@ -9,6 +9,7 @@ dependencies = ["jax>=0.10", "ml_dtypes>=0.4", "numpy>=1.26"]
 
 [project.optional-dependencies]
 umap = ["umap-learn>=0.5"]
+edit = ["optax>=0.2.5"]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.8"]

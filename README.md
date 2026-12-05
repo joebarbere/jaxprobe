@@ -4,7 +4,7 @@ Interpretability tools for JAX models: capture and patch activations, train spar
 browse features, and trace circuits. PyTorch has TransformerLens, nnsight, SAELens and circuit-tracer;
 JAX has had no maintained equivalent since Penzai was archived. jaxprobe aims to fill that gap.
 
-**Status: pre-alpha.** `core`, `sae`, `steer`, `dash`, `autointerp`, `lens`, `monitor`, `trace`, `directions`, `io`, `probe`,
+**Status: pre-alpha.** `core`, `sae`, `steer`, `dash`, `autointerp`, `lens`, `monitor`, `trace`, `directions`, `edit`, `io`, `probe`,
 `reduce`, `batch` and `viz` (architecture diagrams and animated forward passes) work and are tested. The
 API may still change.
 
@@ -64,8 +64,10 @@ Both mistakes raise `TapError` rather than returning wrong or leaked values.
   It provides losses, decoder renormalisation and a `splice` patch for loss-recovered evaluation. Metrics: FVU,
   loss recovered, density.
 - **steer**: mean-difference (CAA) and ActAdd vectors; `add` and `ablate` patches; `orthogonalize`, which bakes
-  an ablation into the weights; `sweep` over layer × coefficient; KL for damage; `random_like`, a random vector
-  with the same norm, as the control for "would any push this size do it?".
+  an ablation into the weights (per-layer directions and strengths, and `preserve_norm` for magnitude-preserving
+  orthogonal ablation, MPOA); `layer_kernel`, a strength profile over depth; `sweep` over layer × coefficient; KL
+  for damage; `random_like`, a random vector with the same norm, as the control for "would any push this size
+  do it?".
 - **lens**: the logit lens and the tuned lens (Belrose et al. 2023) over any stack of residual-stream states.
   `stats` reads every layer one at a time (no layers × tokens × vocab array): KL to the final prediction,
   agreement, entropy, top tokens, the rank and log-probability of a target token, and the log-probability of
@@ -107,9 +109,16 @@ Both mistakes raise `TapError` rather than returning wrong or leaked values.
 - **directions**: the refusal-direction recipe of Arditi et al. 2024. `collect` streams difference-in-means
   statistics over many prompts (optionally spilling every row to disk, resumably); `candidates`;
   `refusal_score` (first-token log-odds, no generation); `arditi_score`, `grid` and `select` for choosing a layer
-  and position; `abliterate` (globs over parameter paths) and `check_edit`; `hf_edit` for Hugging Face names.
+  and position; `abliterate` (globs over parameter paths, per-layer strengths, MPOA) and `check_edit`; `hf_edit`
+  for Hugging Face names (with a strength profile per writer). Heretic's refinements: `candidates(...,
+  projected=True)` / `orthogonal_to` (projected abliteration), `interpolate` (a direction at a fractional layer),
+  and `collect(..., winsorize_q=)` for models with massive activations.
   `pca`: the principal axis of paired differences, the representation-engineering recipe (Zou et al. 2023; the
   repeng library), per layer and position.
+- **edit**: fit a low-rank weight edit to one matrix's captured inputs and outputs, keeping one prompt set's
+  outputs and steering another's toward them: the objective of Heretic's Arbitrary-Rank Ablation (Weidmann
+  2026), with L-BFGS. `fit_lowrank`, `apply_lowrank`, `ara_loss`, `knn_mean_distance`. Needs optax
+  (`pip install jaxprobe[edit]`).
 - **probe**: logistic-regression probes on activations (`fit_logistic`, `score`, `direction`, `auc`).
 - **io**: safetensors without extra dependencies: `save`/`load` pytrees (sharded, memory-mapped, partial loads,
   atomic writes); `edit_checkpoint`, which edits a Hugging Face checkpoint one tensor at a time; `diff`, which

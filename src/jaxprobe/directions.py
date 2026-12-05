@@ -44,8 +44,20 @@ class Stats:
         return Stats(self.sum + other.sum, self.n + other.n)
 
 
+def winsorize(q: float):
+    """Reducer: clamp each vector's components (last axis) to ± its q-quantile of absolute values. Taming the few
+    "massive activations" some models carry (Sun et al. 2024, arXiv 2402.17762) before taking means, as Heretic's
+    winsorization_quantile does; q = 1 changes nothing."""
+    def f(x):
+        xf = x.astype(jnp.float32)
+        c = jnp.quantile(jnp.abs(xf), q, axis=-1, keepdims=True)
+        return jnp.clip(xf, -c, c).astype(x.dtype)
+    return f
+
+
 def collect(fn: Callable, params, batches: Iterable[Mapping[str, Any]], *, at: str, positions="last",
-            args: Callable[[Mapping], tuple] = lambda b: (b["tokens"],), spill=None, dtype=np.float16):
+            args: Callable[[Mapping], tuple] = lambda b: (b["tokens"],), spill=None, dtype=np.float16,
+            winsorize_q: float | None = None):
     """Mean activation of tap `at` over many prompts, without keeping them: fn(params, *args(batch)) is run under
     jaxprobe with a reducer at the tap, inside the scan body, so each step returns only a (layers, P, d) sum.
 
@@ -55,6 +67,8 @@ def collect(fn: Callable, params, batches: Iterable[Mapping[str, Any]], *, at: s
     spill: a `jaxprobe.io.Spill` (N, layers, [P,] d) to also keep every row's reduced activations on disk, in
            input order. Batches already written are skipped, so a rerun resumes; the returned Stats then cover only
            the rows computed in this call (take the mean of spill.array for all of them).
+    winsorize_q: clamp each row's reduced activation to its q-quantile of |components| before summing
+           (see `winsorize`).
     Returns Stats (sum has shape (layers, P, d) for positions lists, (layers, d) for "last"/"mean")."""
     if positions == "last":
         sel, tail = reduce.last, 1
@@ -64,7 +78,8 @@ def collect(fn: Callable, params, batches: Iterable[Mapping[str, Any]], *, at: s
         sel, tail = reduce.positions(positions), 2
 
     def per_row(mask):
-        return reduce.masked_mean(mask) if sel is None else sel
+        r = reduce.masked_mean(mask) if sel is None else sel
+        return r if winsorize_q is None else reduce.compose(r, winsorize(winsorize_q))
 
     @jax.jit
     def summed(params, weights, mask, *a):
@@ -106,9 +121,32 @@ def _one(caps: Mapping, pat: str):
     return next(iter(caps.values()))
 
 
-def candidates(pos: Stats, neg: Stats):
-    """Difference in means, one candidate direction per layer (and position): mean(pos) − mean(neg)."""
-    return pos.mean - neg.mean
+def candidates(pos: Stats, neg: Stats, projected: bool = False):
+    """Difference in means, one candidate direction per layer (and position): mean(pos) − mean(neg).
+
+    projected: remove from each candidate its component along mean(neg) at the same layer (and position), so
+    ablating it doesn't also shrink what the harmless prompts have in common: "projected abliteration" (J. Lai
+    2025), on by default in Heretic. See `orthogonal_to`."""
+    c = pos.mean - neg.mean
+    return orthogonal_to(c, neg.mean) if projected else c
+
+
+def orthogonal_to(u, v):
+    """u with its component along v removed (along the last axis, batched): u − (u·v̂) v̂."""
+    u, v = jnp.asarray(u, jnp.float32), jnp.asarray(v, jnp.float32)
+    vh = v / jnp.linalg.norm(v, axis=-1, keepdims=True)
+    return u - jnp.sum(u * vh, -1, keepdims=True) * vh
+
+
+def interpolate(dirs, index: float):
+    """A unit direction at a fractional layer: the normalized blend of dirs[⌊index⌋] and dirs[⌊index⌋+1]
+    (dirs: (layers, d)). Lets a search treat "which layer's direction" as continuous, as Heretic's
+    direction_index does."""
+    dirs = jnp.asarray(dirs, jnp.float32)
+    i = jnp.clip(jnp.floor(index).astype(jnp.int32), 0, dirs.shape[0] - 2)
+    t = jnp.clip(index - i, 0.0, 1.0)
+    v = (1 - t) * dirs[i] + t * dirs[i + 1]
+    return v / jnp.linalg.norm(v)
 
 
 def pca(pos, neg=None, *, center: bool | None = None, k: int = 1, return_explained: bool = False):
@@ -199,10 +237,15 @@ def _path(kp) -> str:
     return ".".join(parts)
 
 
-def abliterate(params, u, writers: Mapping[str, int] | Sequence[str], alpha: float = 1.0):
+def abliterate(params, u, writers: Mapping[str, int] | Sequence[str], alpha=1.0, preserve_norm: bool = False):
     """Project u out of every parameter that writes to the residual stream: W ← W − α (W û) ûᵀ along the axis
     that lands in the stream. writers: {glob on dotted param paths: that axis} (or a list of globs, axis -1).
     Afterwards the model behaves as if u were ablated after every write — check with `check_edit`.
+
+    For stacked layer parameters (L, …), u may be one direction per layer (L, d) and alpha one strength per layer
+    (L,), e.g. `steer.layer_kernel(...)`; unstacked writers (the embedding) then need a scalar alpha and a (d,) u,
+    so edit them in a separate call. preserve_norm: Heretic's MPOA (see `steer.orthogonalize`); `check_edit` will
+    then show a small difference, by design.
 
     Tied embeddings: if the unembedding reuses the embedding matrix, editing it also edits the read-out, and the
     final norm's gain can bring u back in front of it. Untie first (keep the original as the unembedding)."""
@@ -214,7 +257,7 @@ def abliterate(params, u, writers: Mapping[str, int] | Sequence[str], alpha: flo
         for pat, axis in w.items():
             if fnmatch.fnmatchcase(name, pat):
                 hit.add(pat)
-                return steer.orthogonalize(x, u, alpha, axis=axis)
+                return steer.orthogonalize(x, u, alpha, axis=axis, preserve_norm=preserve_norm)
         return x
     out = jax.tree_util.tree_map_with_path(f, params)
     missing = set(w) - hit
@@ -236,22 +279,41 @@ HF_WRITERS = {"*embed_tokens.weight": -1, "*o_proj.weight": 0, "*down_proj.weigh
               "*down_proj.bias": 0}
 
 
-def hf_edit(u, alpha: float = 1.0, writers: Mapping[str, int] = HF_WRITERS, per_layer=None):
+def hf_edit(u, alpha=1.0, writers: Mapping[str, int] = HF_WRITERS, per_layer=None, preserve_norm: bool = False,
+            alpha_by_writer: Mapping[str, Any] | None = None):
     """(edit, match) for `jaxprobe.io.edit_checkpoint`: abliterate a Hugging Face checkpoint tensor by tensor on the
     CPU in float32 (one tensor in memory at a time). per_layer: optional (L, d) directions, picked by the
     "layers.<i>." in each name (the embedding uses u). Check config.json for tie_word_embeddings first: a tied
-    lm_head would be edited too (see `abliterate`)."""
+    lm_head would be edited too (see `abliterate`).
+
+    alpha: a scalar, or one strength per layer (L,) (e.g. `steer.layer_kernel`); alpha_by_writer: {writer glob:
+    alpha} to give attention and MLP outputs their own profiles, as Heretic does (unlisted writers use alpha).
+    A tensor whose strength is 0 is returned unchanged. preserve_norm: MPOA (see `steer.orthogonalize`)."""
     u0 = np.asarray(u, np.float32)
     u0 = u0 / np.linalg.norm(u0)
     per = None if per_layer is None else np.asarray(per_layer, np.float32)
 
     def edit(name, a):
-        axis = next(ax for pat, ax in writers.items() if fnmatch.fnmatchcase(name, pat))
+        pat = next(p for p in writers if fnmatch.fnmatchcase(name, p))
+        axis = writers[pat]
         v = u0
         m = re.search(r"layers\.(\d+)\.", name)
         if per is not None and m:
             v = per[int(m[1])] / np.linalg.norm(per[int(m[1])])
+        al = np.asarray((alpha_by_writer or {}).get(pat, alpha), np.float32)
+        if al.ndim:
+            if not m:
+                raise ValueError(f"{name}: a per-layer alpha needs a layer index in the name")
+            al = al[int(m[1])]
+        if float(al) == 0.0:
+            return a
         x = np.moveaxis(np.asarray(a, np.float32), axis, -1)
-        x = x - alpha * (x @ v)[..., None] * v
+        if preserve_norm and x.ndim >= 2:
+            norms = np.linalg.norm(x, axis=-2, keepdims=True)
+            xn = x / np.maximum(norms, 1e-12)
+            x = xn - al * (xn @ v)[..., None] * v
+            x = x / np.maximum(np.linalg.norm(x, axis=-2, keepdims=True), 1e-12) * norms
+        else:
+            x = x - al * (x @ v)[..., None] * v
         return np.moveaxis(x, -1, axis).astype(a.dtype)
     return edit, list(writers)
