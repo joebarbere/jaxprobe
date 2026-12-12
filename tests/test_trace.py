@@ -107,6 +107,46 @@ def test_ablate_features_patch():
                                a0["layers.mlp_out"][layer, 0, pos] - g.act[0] * TC["W_dec"][layer, f], atol=1e-5)
 
 
+def _mlp_out(patch=None):
+    _, a = jp.run(model, TOK, capture="layers.mlp_out", **({"patch": patch} if patch else {}))
+    return a["layers.mlp_out"]
+
+
+def test_patch_features_injects_inactive_feature():
+    g = trace.attribute(model, TOK, TC, k=4, skip_positions=())
+    active = {tuple(int(v) for v in f) for f in g.feat}
+    layer, pos = 1, 3
+    f = next(i for i in range(32) if (layer, pos, i) not in active)          # a feature not firing here
+    a0, a1 = _mlp_out(), _mlp_out(trace.patch_features(TC, jnp.full(L, 2.0), [(layer, pos, f)], [1.5]))
+    np.testing.assert_allclose(a1[layer, 0, pos], a0[layer, 0, pos] + 1.5 * TC["W_dec"][layer, f] / 2.0, atol=1e-5)
+    np.testing.assert_allclose(a1[:layer], a0[:layer], atol=1e-6)            # earlier layers untouched
+    np.testing.assert_allclose(np.delete(a1[layer, 0], pos, 0), np.delete(a0[layer, 0], pos, 0), atol=1e-6)
+    assert not np.allclose(a1[layer + 1:], a0[layer + 1:], atol=1e-4)        # later layers respond
+
+
+@pytest.mark.parametrize("scale", [0.0, 2.0, -1.0])
+def test_ablate_features_scales(scale):
+    g = trace.attribute(model, TOK, TC, k=4, skip_positions=())
+    feats, vals = [tuple(int(v) for v in g.feat[0])], [g.act[0]]
+    a1 = _mlp_out(trace.ablate_features(TC, jnp.ones(L), feats, vals, scale=scale))
+    a2 = _mlp_out(trace.patch_features(TC, jnp.ones(L), feats, [(scale - 1.0) * g.act[0]]))
+    np.testing.assert_allclose(a1, a2, atol=1e-6)
+
+
+def test_swap_features_removes_and_injects():
+    g = trace.attribute(model, TOK, TC, k=4, skip_positions=())
+    rem = tuple(int(v) for v in g.feat[0])
+    layer, pos, _ = rem
+    add = (layer, pos, next(i for i in range(32) if i != rem[2]))
+    a0 = _mlp_out()
+    a1 = _mlp_out(trace.swap_features(TC, jnp.ones(L), [rem], [g.act[0]], [add], [0.7], strength=2.0))
+    want = a0[layer, 0, pos] - g.act[0] * TC["W_dec"][layer, rem[2]] + 1.4 * TC["W_dec"][layer, add[2]]
+    np.testing.assert_allclose(a1[layer, 0, pos], want, atol=1e-5)
+    logits0 = jp.run(model, TOK)[0]
+    logits1 = jp.run(model, TOK, patch=trace.swap_features(TC, jnp.ones(L), [rem], [g.act[0]], [add], [0.7]))[0]
+    assert not np.allclose(logits0[0, -1], logits1[0, -1], atol=1e-4)         # the output moves
+
+
 def test_write_graph(tmp_path):
     import json
     g = trace.prune(trace.attribute(model, TOK, TC, k=4))

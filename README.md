@@ -99,8 +99,9 @@ Both mistakes raise `TapError` rather than returning wrong or leaked values.
 - **trace**: attribution graphs (Ameisen et al. 2025) with per-layer transcoders. `attribute` replaces each MLP
   by its transcoder plus an error term, freezes the tapped nonlinearities (attention patterns, norm scales), and
   gets every edge of the resulting linear model from one batched `jax.vjp`. `prune` keeps the nodes and edges
-  that carry most of the influence and reports replacement and completeness scores. `ablate_features` tests
-  a graph on the real model. `to_json` and `write_graph` export circuit-tracer's graph format, which its viewer
+  that carry most of the influence and reports replacement and completeness scores. `ablate_features`,
+  `patch_features` and `swap_features` test a graph on the real model: remove or scale its features, inject
+  features that aren't active (e.g. read off another prompt), or swap one concept for another. `to_json` and `write_graph` export circuit-tracer's graph format, which its viewer
   and Neuronpedia's read.
 - **reduce**: reducers for `capture={pattern: reducer}` (last position, chosen positions, masked mean, weighted
   batch sum). They run inside the scan body, so only the reduced value is stacked and returned.

@@ -278,26 +278,44 @@ def prune(g: Graph, node_threshold: float = 0.8, edge_threshold: float = 0.98, m
 
 
 # ---------------------------------------------------------------- interventions on the real model
-def ablate_features(transcoders, scale_out, features, values, mlp_out: str = "layers.mlp_out", scale: float = 0.0):
-    """A patch for `jaxprobe.run` (batch size 1) that changes the given features' contributions to the real
-    model's MLP outputs: each (layer, position, index) in `features` with activation `values` (from the graph)
-    is multiplied by `scale` (0 = ablate, 2 = double, −1 = flip). Everything downstream is the real model and
-    free to respond, so this tests a graph's claims rather than restating them."""
+def patch_features(transcoders, scale_out, features, deltas, mlp_out: str = "layers.mlp_out"):
+    """A patch for `jaxprobe.run` (batch size 1) that adds `delta` × a feature's decoder vector to the real
+    model's MLP output, for each (layer, position, index) in `features`. The feature need not be active on this
+    prompt: a negative delta equal to its activation removes it, and a positive delta injects it, e.g. with the
+    activation it had on another prompt. Everything downstream is the real model and free to respond."""
     by_layer: dict = {}
-    for (layer, pos, f), a in zip(features, values, strict=True):
-        by_layer.setdefault(int(layer), []).append((int(pos), int(f), float(a)))
+    for (layer, pos, f), dlt in zip(features, deltas, strict=True):
+        by_layer.setdefault(int(layer), []).append((int(pos), int(f), float(dlt)))
 
     def patch(x):
         i = core.index()
         out = x
         for layer, items in by_layer.items():
             d = jnp.zeros(x.shape[1:], jnp.float32)
-            for pos, f, a in items:
-                d = d.at[pos].add((scale - 1.0) * a * transcoders["W_dec"][layer, f] / scale_out[layer])
+            for pos, f, dlt in items:
+                d = d.at[pos].add(dlt * transcoders["W_dec"][layer, f] / scale_out[layer])
             out = jnp.where(i == layer, out + d[None].astype(x.dtype), out)
         return out
 
     return {mlp_out: patch}
+
+
+def ablate_features(transcoders, scale_out, features, values, mlp_out: str = "layers.mlp_out", scale: float = 0.0):
+    """A patch for `jaxprobe.run` (batch size 1) that changes the given features' contributions to the real
+    model's MLP outputs: each (layer, position, index) in `features` with activation `values` (from the graph)
+    is multiplied by `scale` (0 = ablate, 2 = double, −1 = flip). Everything downstream is the real model and
+    free to respond, so this tests a graph's claims rather than restating them."""
+    return patch_features(transcoders, scale_out, features, [(scale - 1.0) * float(a) for a in values], mlp_out)
+
+
+def swap_features(transcoders, scale_out, remove, remove_values, add, add_values, mlp_out: str = "layers.mlp_out",
+                  strength: float = 1.0):
+    """Replace one concept with another (Ameisen et al. 2025's intervention): remove the `remove` features
+    (their activations `remove_values`, e.g. Texas features on a Dallas prompt) and inject the `add` features
+    at `strength` × `add_values` (e.g. California features read off a Los Angeles prompt, placed at the
+    positions where the removed ones were). If the graph's story is right, the answer moves to the new concept."""
+    return patch_features(transcoders, scale_out, list(remove) + list(add),
+                          [-float(a) for a in remove_values] + [strength * float(a) for a in add_values], mlp_out)
 
 
 # ---------------------------------------------------------------- export
